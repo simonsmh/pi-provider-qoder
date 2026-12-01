@@ -44,9 +44,9 @@ describe("staticModels", () => {
   });
 
   it("uses a 1M context window for models confirmed to support it", () => {
-    // Global lite was live-tested through 1,000K tokens (issue #13). auto,
-    // efficient, and gm51model share the same Qoder 1M catalog family.
-    for (const key of ["auto", "efficient", "lite", "gm51model"]) {
+    // auto and efficient share the same Qoder 1M catalog family. Lite and
+    // GLM-5.2 (gm51model) were removed upstream (issue #59).
+    for (const key of ["auto", "efficient"]) {
       const model = staticModels.find((m) => m.upstreamKey === key);
       expect(model, key).toBeDefined();
       expect(model?.contextWindow).toBe(DEFAULT_CONTEXT_WINDOW);
@@ -59,8 +59,8 @@ describe("staticModels", () => {
   });
 
   it("maps friendly ids to static upstream keys without raw-key aliases", () => {
-    expect(getCachedModelConfig("Lite", "global")?.key).toBe("lite");
-    expect(getCachedModelConfig("Qwen3.8-Max", "global")?.key).toBe("qmodel_preview");
+    expect(getCachedModelConfig("DeepSeek-Flash", "global")?.key).toBe("dfmodel");
+    expect(getCachedModelConfig("Qwen3.8-Max", "global")?.key).toBe("qmodel_38max");
     expect(getCachedModelConfig("lite", "global")).toBeNull();
     expect(getCachedModelConfig("qmodel_preview", "global")).toBeNull();
   });

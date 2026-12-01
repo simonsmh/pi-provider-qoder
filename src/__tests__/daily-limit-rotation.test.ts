@@ -38,7 +38,7 @@ function sseEnvelope(body: object, statusCodeValue = 200, statusCode = "OK"): st
 const DAILY_LIMIT_SSE = sseEnvelope({ code: "110", message: "Billing daily count exceeded" }, 403);
 
 function makeModel(): Model<Api> {
-  return { id: "Lite", api: "qoder-api" as Api, provider: "qoder" } as Model<Api>;
+  return { id: "Ultimate", api: "qoder-api" as Api, provider: "qoder" } as Model<Api>;
 }
 
 function makeContext(): Context {
