@@ -117,7 +117,7 @@ function mockFetch(body: string): typeof fetch {
   return vi.fn(async () => response) as unknown as typeof fetch;
 }
 
-function makeModel(provider = "qoder", id = "Lite"): Model<Api> {
+function makeModel(provider = "qoder", id = "Ultimate"): Model<Api> {
   return { id, api: "qoder-api" as Api, provider } as Model<Api>;
 }
 
@@ -205,10 +205,10 @@ describe("streamQoder", () => {
 
   it("sends the internal upstream key for a friendly model id", async () => {
     globalThis.fetch = mockFetch(SUCCESS_SSE);
-    await consume(streamQoder(makeModel("qoder", "Lite"), makeContext(), { apiKey: "fake" }));
+    await consume(streamQoder(makeModel("qoder", "Ultimate"), makeContext(), { apiKey: "fake" }));
 
     const init = vi.mocked(globalThis.fetch).mock.calls[0][1];
-    expect(init?.headers).toEqual(expect.objectContaining({ "X-Model-Key": "lite" }));
+    expect(init?.headers).toEqual(expect.objectContaining({ "X-Model-Key": "ultimate" }));
 
     const custom = "_doRTgHZBKcGVjlvpC,@aFSx#DPuNJme&i*MzLOEn)sUrthbf%Y^w.(kIQyXqWA!";
     const standard = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -225,8 +225,8 @@ describe("streamQoder", () => {
       chat_context: { extra: { modelConfig: { key: string } } };
       model_config: { key: string };
     };
-    expect(body.chat_context.extra.modelConfig.key).toBe("lite");
-    expect(body.model_config.key).toBe("lite");
+    expect(body.chat_context.extra.modelConfig.key).toBe("ultimate");
+    expect(body.model_config.key).toBe("ultimate");
   });
 
   it("sends full disable signals when thinking is off", async () => {
