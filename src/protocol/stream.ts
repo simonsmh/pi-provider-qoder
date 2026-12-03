@@ -23,6 +23,7 @@ import { applyQoderCredits } from "../credits.js";
 import { rememberChatBaseUrl, rotateChatEndpoint } from "../endpoints.js";
 import { getQoderChatBaseUrl, getQoderChatURL, getQoderRegionConfig } from "../region.js";
 import { qoderEncodeBody } from "./encoding.js";
+import { QUEUE_MAX_WAIT_MS, waitForQueueSlot } from "./queue.js";
 import { isDegenerateDsmlTurn, stripDsmlResidue, stripThinkingTags, ThinkingTagParser } from "./thinking.js";
 import { transformMessagesForQoder, transformTools } from "./transform.js";
 
@@ -32,12 +33,14 @@ import { transformMessagesForQoder, transformTools } from "./transform.js";
  * re-sends the request after `retryAfterSeconds`; without that recovery one
  * transient rejection kills the whole turn. We mirror the bounded part of it.
  *
- * A real queue (`isQueued:true`) is NOT retried in-line: the wait can be
- * minutes, and sleeping inside the stream would block the turn under the
- * host's abort and retry policy. Instead the queued rejection is surfaced
- * as a host-schedulable error carrying the queue fields and a
- * `retry-after-ms=` hint, with no bare `403` in the text (a bare 403 is
- * classified as an auth failure by the host and never retried).
+ * A real queue (`isQueued:true`) is waited out the way the official client
+ * waits it out: poll `queue/status` about every 30s until the slot frees,
+ * then re-send (see protocol/queue.ts). The wait is bounded per turn
+ * (QUEUE_MAX_WAIT_MS, shared across attempts) and abort-aware; a queue
+ * that never drains still ends as a host-schedulable error carrying the
+ * queue fields and a `retry-after-ms=` hint, with no bare `403` in the text
+ * (a bare 403 is classified as an auth failure by the host and never
+ * retried).
  */
 const MODEL_BUSY_CODE = "10605";
 const DEFAULT_MODEL_BUSY_RETRIES = 2;
@@ -128,8 +131,9 @@ export function isDailyChatLimitRejection(body: unknown): boolean {
  *   snapshot carries the wait hint, preferring `waitTime` (seconds until
  *   this request's slot) over `retryAfterSeconds` (a minimum re-ask
  *   interval); re-asking at the shorter interval would land at the back
- *   of the queue. The stream loop does NOT sleep on this — it surfaces
- *   a host-schedulable error instead.
+ *   of the queue. The stream loop waits this out via waitForQueueSlot
+ *   (protocol/queue.ts) and only surfaces the host-schedulable error when
+ *   the wait budget runs out.
  * - Missing flags or any other code: not a busy signal, keep the
  *   previous failure behavior.
  */
@@ -783,6 +787,10 @@ export function streamQoder(
       // relogin branch in the retry loop below).
       let relogged = false;
 
+      // Queue-wait time already spent this turn, shared across attempts so a
+      // queue that never drains cannot wait forever (see the queued branch).
+      let queueWaitSpentMs = 0;
+
       const runAttempt = async (): Promise<void> => {
         // Reset every mutable output field BEFORE the request: a failed attempt
         // may otherwise leak metadata, usage (including Qoder credits) or a
@@ -907,6 +915,46 @@ export function streamQoder(
                     // duplicate the content already emitted.
                     if (sawModelOutput) {
                       throw new Error("Qoder model rejected the request after partial output (10605 RESOURCE_LIMIT)");
+                    }
+                    // Mirror the official CLI: a queued request waits on the
+                    // scheduler instead of failing the turn. Poll queue/status
+                    // until the slot frees, then fall through to the recovery
+                    // re-send below (new request_id, same request_set_id).
+                    // The wait budget is shared across attempts, so a queue
+                    // that never drains still ends as the terminal queued
+                    // error the host can reschedule.
+                    const remainingQueueMs = QUEUE_MAX_WAIT_MS - queueWaitSpentMs;
+                    if (remainingQueueMs > 0) {
+                      // Narrow the (always-set) token for the nested closure:
+                      // TS cannot carry the outer guard into runAttempt.
+                      const chatToken = accessToken;
+                      if (!chatToken) throw new Error("Qoder credentials not set.");
+                      const { ready, waitedMs } = await waitForQueueSlot({
+                        baseUrl: getQoderChatBaseUrl(providerMode),
+                        recordID,
+                        modelKey: qoderModel,
+                        queueType: busy.queueType,
+                        buildHeaders: (url) => ({
+                          ...buildAuthHeaders(null, url, {
+                            userID,
+                            authToken: chatToken,
+                            name,
+                            email,
+                            machineID,
+                          }),
+                          "X-Model-Key": qoderModel,
+                        }),
+                        signal: options?.signal,
+                        maxWaitMs: remainingQueueMs,
+                      });
+                      queueWaitSpentMs += waitedMs;
+                      if (ready) {
+                        throw new QoderModelBusyError(
+                          "Qoder model queue slot ready (10605 RESOURCE_LIMIT)",
+                          0,
+                          sawModelOutput,
+                        );
+                      }
                     }
                     throw formatQueuedBusyError(busy);
                   }
