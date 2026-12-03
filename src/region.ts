@@ -33,9 +33,12 @@ const QODER_REGIONS: Record<QoderMode, QoderRegionConfig> = {
     mode: "global",
     providerID: "qoder",
     name: "Qoder",
-    // Production client id of Qoder's CLI (@qoder-ai/qodercli), as
-    // magpie-community/plugins records it.
-    clientId: "732aef47-9cf2-46a2-95fe-4cebb5d0d1fa",
+    // Production client id the site's CLI sends in the device flow.
+    // Observed live from @qoder-ai/qodercli 1.1.104 (2026-12-03): both the
+    // global and the CN CLIs send e883ade2 — the same id magpie's table
+    // lists for CN only. magpie's per-site global value (732aef47…) is not
+    // what the official CLI sends, so the plugin sends the observed one.
+    clientId: "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb",
     baseUrl: "https://api3.qoder.sh/",
     openApiUrl: "https://openapi.qoder.sh",
     centerUrl: "https://center.qoder.sh",

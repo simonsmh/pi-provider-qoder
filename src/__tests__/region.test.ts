@@ -45,15 +45,16 @@ describe("Qoder regions", () => {
   });
 
   it("builds the unified login endpoints per site", () => {
-    // One device flow per site, each with its own client id and hosts.
-    expect(getQoderRegionConfig("global").clientId).toBe("732aef47-9cf2-46a2-95fe-4cebb5d0d1fa");
+    // One device flow per site, each with its own hosts — but one client id:
+    // the official CLI sends e883ade2 on both sites (observed live, 2026-12-03).
+    expect(getQoderRegionConfig("global").clientId).toBe("e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb");
     expect(getQoderRegionConfig("cn").clientId).toBe("e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb");
     expect(getQoderRegionConfig("global").deviceChat).toBe(false);
     expect(getQoderRegionConfig("cn").deviceChat).toBe(true);
 
     const globalLogin = getQoderDeviceLoginURL("global", "challenge", "machine-1", "nonce-1");
     expect(globalLogin).toContain("https://qoder.com/device/selectAccounts?");
-    expect(globalLogin).toContain("client_id=732aef47-9cf2-46a2-95fe-4cebb5d0d1fa");
+    expect(globalLogin).toContain("client_id=e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb");
     const cnLogin = getQoderDeviceLoginURL("cn", "challenge", "machine-1", "nonce-1");
     expect(cnLogin).toContain("https://qoder.cn/device/selectAccounts?");
     expect(cnLogin).toContain("client_id=e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb");
