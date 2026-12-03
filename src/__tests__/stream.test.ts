@@ -12,6 +12,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import * as PiAi from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { getCachedCredentials, saveCredentialsToAuthFile } from "../auth/oauth.js";
 import { clearQoderModelsMemCache } from "../catalog.js";
 import type { QoderUsage } from "../credits.js";
 import { resolveRequestContext, streamQoder } from "../protocol/stream.js";
@@ -30,6 +31,8 @@ vi.mock("../auth/oauth.js", () => ({
     refresh: "",
     expires: 0,
   }),
+  getCachedCredentials: vi.fn().mockReturnValue(null),
+  saveCredentialsToAuthFile: vi.fn(),
 }));
 
 /**
@@ -201,6 +204,42 @@ describe("streamQoder", () => {
     expect(msg.stopReason).toBe("stop");
     const text = msg.content.find((c) => c.type === "text");
     expect(text && "text" in text ? text.text : "").toBe("OK");
+  });
+
+  it("renews once and retries after a 105 Login expired rejection", async () => {
+    vi.mocked(getCachedCredentials).mockReturnValueOnce({
+      access: "jt-old",
+      refresh: "jrt-old",
+      expires: Date.now() + 3600000,
+      userID: "test-user",
+      email: "test@example.com",
+      name: "Test User",
+      machineID: "test-machine",
+    } as never);
+    let chatCalls = 0;
+    globalThis.fetch = vi.fn(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes("/api/v1/jobToken/refresh")) {
+        return new Response(JSON.stringify({ token: "jt-new", refresh_token: "jrt-new", expires_in: 86400000 }), {
+          status: 200,
+        });
+      }
+      chatCalls++;
+      if (chatCalls === 1) {
+        return new Response('{"code":"105","message":"Login expired"}', { status: 403 });
+      }
+      return new Response(SUCCESS_SSE, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as unknown as typeof fetch;
+
+    const stream = streamQoder(makeModel(), makeContext(), { apiKey: "jt-old" });
+    const events = await consume(stream);
+
+    const done = events.find((e) => e.type === "done");
+    expect(done, "expected a done event after the renewal").toBeDefined();
+    const msg = (done as { message: AssistantMessage }).message;
+    expect(msg.stopReason).toBe("stop");
+    expect(chatCalls).toBe(2);
+    expect(saveCredentialsToAuthFile).toHaveBeenCalledWith("qoder", expect.objectContaining({ access: "jt-new" }));
   });
 
   it("sends the internal upstream key for a friendly model id", async () => {

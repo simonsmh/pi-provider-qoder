@@ -1,5 +1,7 @@
 import type { OAuthCredentials } from "@earendil-works/pi-ai";
 import { getQoderRegionConfig, getQoderUsageURL, type QoderMode } from "../region.js";
+import { saveCredentialsToAuthFile } from "./oauth.js";
+import { normalizeSession, type QoderSession, refreshDeviceTokenPair } from "./session.js";
 
 export interface QoderQuotaBucket {
   total?: number;
@@ -69,16 +71,19 @@ export function normalizeQoderQuotaSnapshot(value: unknown): QoderQuotaSnapshot 
   return { userQuota, ...(addOnQuota ? { addOnQuota } : {}), orgResourcePackage, expiresAt };
 }
 
-export async function fetchQoderUsageForMode(
-  credentials: OAuthCredentials,
-  mode: QoderMode,
-  signal?: AbortSignal,
-): Promise<QoderProviderUsage> {
-  const region = getQoderRegionConfig(mode);
+/** The usage endpoint refused the token (401/403): rotate and retry once. */
+class UsageRefusedError extends Error {
+  constructor(status: number) {
+    super(`Failed to fetch Qoder usage (${status})`);
+    this.name = "UsageRefusedError";
+  }
+}
+
+async function fetchUsageWithToken(mode: QoderMode, token: string, signal?: AbortSignal): Promise<Response> {
   const response = await fetch(getQoderUsageURL(mode), {
     method: "GET",
     headers: {
-      Authorization: `Bearer ${credentials.access}`,
+      Authorization: `Bearer ${token}`,
       Accept: "application/json",
       "User-Agent": "pi-provider-qoder",
     },
@@ -87,8 +92,36 @@ export async function fetchQoderUsageForMode(
 
   if (!response.ok) {
     // Do not expose a server-controlled statusText or body in UI errors.
+    if (response.status === 401 || response.status === 403) throw new UsageRefusedError(response.status);
     throw new Error(`Failed to fetch Qoder usage (${response.status})`);
   }
+  return response;
+}
+
+export async function fetchQoderUsageForMode(
+  credentials: OAuthCredentials,
+  mode: QoderMode,
+  signal?: AbortSignal,
+): Promise<QoderProviderUsage> {
+  const region = getQoderRegionConfig(mode);
+  const session = normalizeSession(credentials);
+  // Usage reads on the device token when the session has one (magpie's
+  // `usageEnv`); a PAT account has none, so its job token signs the read.
+  // The device token has no recorded expiry and is rotated when refused.
+  const token = session.deviceToken || session.access;
+  const response = await fetchUsageWithToken(mode, token, signal).catch(async (error) => {
+    if (session.deviceToken && error instanceof UsageRefusedError) {
+      const device = await refreshDeviceTokenPair(session, mode, false);
+      const rotated: QoderSession = {
+        ...session,
+        deviceToken: device.token,
+        deviceRefresh: device.refreshToken,
+      };
+      saveCredentialsToAuthFile(region.providerID, rotated);
+      return fetchUsageWithToken(mode, device.token, signal);
+    }
+    throw error;
+  });
 
   const raw = asRecord(await response.json());
   if (!raw) throw new Error("Invalid Qoder usage response");

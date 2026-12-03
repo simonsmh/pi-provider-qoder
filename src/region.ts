@@ -3,25 +3,39 @@ export type QoderMode = "global" | "cn";
 export interface QoderRegionConfig {
   mode: QoderMode;
   providerID: "qoder" | "qoder-cn";
+  /** Display name of the site, as magpie's site table names it. */
+  name: string;
+  /** The production client id the site's own CLI sends in the device flow. */
+  clientId: string;
   baseUrl: string;
   openApiUrl: string;
   centerUrl: string;
   manageUrl: string;
   patManageUrl: string;
-  deviceLoginUrl?: string;
+  deviceLoginUrl: string;
   modelCacheFile: string;
   patEnvNames: readonly string[];
   loginName: string;
   userNameFallback: string;
   userEmailFallback: string;
   usageTitle: string;
-  supportsBrowserLogin: boolean;
+  /**
+   * The site's CLI chats on the device token itself and never asks for a job
+   * token, so a refused job-token trade falls back to the device token as the
+   * chat token instead of failing login (magpie qoder-cn, `deviceChat`).
+   * The international site always trades for a job token.
+   */
+  deviceChat: boolean;
 }
 
 const QODER_REGIONS: Record<QoderMode, QoderRegionConfig> = {
   global: {
     mode: "global",
     providerID: "qoder",
+    name: "Qoder",
+    // Production client id of Qoder's CLI (@qoder-ai/qodercli), as
+    // magpie-community/plugins records it.
+    clientId: "732aef47-9cf2-46a2-95fe-4cebb5d0d1fa",
     baseUrl: "https://api3.qoder.sh/",
     openApiUrl: "https://openapi.qoder.sh",
     centerUrl: "https://center.qoder.sh",
@@ -34,23 +48,29 @@ const QODER_REGIONS: Record<QoderMode, QoderRegionConfig> = {
     userNameFallback: "Qoder User",
     userEmailFallback: "user@qoder.com",
     usageTitle: "Qoder AI Plan",
-    supportsBrowserLogin: true,
+    deviceChat: false,
   },
   cn: {
     mode: "cn",
     providerID: "qoder-cn",
+    name: "Qoder CN",
+    // Production client id of Qoder CN's CLI (@qodercn-ai/qoderclicn), as
+    // magpie-community/plugins records it. qoder.cn and qoder.com.cn serve
+    // the same app; the device flow signs in on qoder.cn.
+    clientId: "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb",
     baseUrl: "https://gateway.qoder.com.cn/",
     openApiUrl: "https://openapi.qoder.com.cn",
     centerUrl: "https://gateway.qoder.com.cn",
     manageUrl: "https://qoder.com.cn",
     patManageUrl: "https://qoder.com.cn/account/integrations",
+    deviceLoginUrl: "https://qoder.cn/device/selectAccounts",
     modelCacheFile: "qoder-cn-models-cache.json",
     patEnvNames: ["QODERCN_API_KEY", "QODERCN_PERSONAL_ACCESS_TOKEN", "QODERCN_PAT"],
-    loginName: "Qoder CN (PAT)",
+    loginName: "Qoder CN (Browser / PAT)",
     userNameFallback: "Qoder CN User",
     userEmailFallback: "user@qoder.com.cn",
     usageTitle: "Qoder CN Plan",
-    supportsBrowserLogin: false,
+    deviceChat: true,
   },
 };
 
@@ -109,17 +129,55 @@ export function getQoderUsageURL(mode: QoderMode): string {
   return `${getQoderRegionConfig(mode).openApiUrl}/api/v2/quota/usage`;
 }
 
+/**
+ * Legacy device-token refresh endpoint, kept for compatibility: the unified
+ * refresh dispatcher (auth/session.ts) uses the openapi job/device refresh
+ * endpoints instead.
+ */
 export function getQoderRefreshURL(mode: QoderMode): string {
   return `${getQoderRegionConfig(mode).centerUrl}/algo/api/v3/user/refresh_token`;
 }
 
-export function getQoderDeviceLoginURL(codeChallenge: string, machineID: string, nonce: string): string {
-  const baseUrl = getQoderRegionConfig("global").deviceLoginUrl;
-  if (!baseUrl) throw new Error("Qoder browser login URL is not configured");
-  return `${baseUrl}?challenge=${codeChallenge}&challenge_method=S256&machine_id=${machineID}&nonce=${nonce}`;
+/**
+ * Trade a device token for the job token chat calls use:
+ * POST /api/v1/me/jobToken { clientId } with the device token as bearer.
+ * This is the step the old device flow skipped — it used the device token
+ * itself as the chat token on both sites. Magpie's deviceSignIn does the
+ * trade on both sites; on Qoder CN a 4xx answer means the CLI's own
+ * behaviour instead (chat on the device token, `deviceChat`).
+ */
+export function getQoderJobTokenURL(mode: QoderMode): string {
+  return `${getQoderRegionConfig(mode).openApiUrl}/api/v1/me/jobToken`;
 }
 
-export function getQoderDevicePollURL(nonce: string, codeVerifier: string): string {
-  const baseUrl = getQoderRegionConfig("global").openApiUrl;
+/** Refresh a job token: POST /api/v1/jobToken/refresh { refresh_token }. */
+export function getQoderJobRefreshURL(mode: QoderMode): string {
+  return `${getQoderRegionConfig(mode).openApiUrl}/api/v1/jobToken/refresh`;
+}
+
+/** Refresh a device token: POST /api/v1/deviceToken/refresh { refresh_token }. */
+export function getQoderDeviceRefreshURL(mode: QoderMode): string {
+  return `${getQoderRegionConfig(mode).openApiUrl}/api/v1/deviceToken/refresh`;
+}
+
+export function getQoderDeviceLoginURL(
+  mode: QoderMode,
+  codeChallenge: string,
+  machineID: string,
+  nonce: string,
+): string {
+  const region = getQoderRegionConfig(mode);
+  const params = new URLSearchParams({
+    challenge: codeChallenge,
+    challenge_method: "S256",
+    machine_id: machineID,
+    nonce,
+    client_id: region.clientId,
+  });
+  return `${region.deviceLoginUrl}?${params}`;
+}
+
+export function getQoderDevicePollURL(mode: QoderMode, nonce: string, codeVerifier: string): string {
+  const baseUrl = getQoderRegionConfig(mode).openApiUrl;
   return `${baseUrl}/api/v1/deviceToken/poll?nonce=${encodeURIComponent(nonce)}&verifier=${encodeURIComponent(codeVerifier)}&challenge_method=S256`;
 }

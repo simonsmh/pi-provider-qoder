@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   getQoderBaseUrl,
   getQoderChatURL,
+  getQoderDeviceLoginURL,
+  getQoderDevicePollURL,
+  getQoderDeviceRefreshURL,
   getQoderExchangeURL,
+  getQoderJobRefreshURL,
+  getQoderJobTokenURL,
   getQoderModelListURL,
   getQoderRefreshURL,
   getQoderRegionConfig,
@@ -37,6 +42,31 @@ describe("Qoder regions", () => {
     expect(getQoderUserInfoURL("cn")).toBe("https://openapi.qoder.com.cn/api/v1/userinfo");
     expect(getQoderUsageURL("cn")).toBe("https://openapi.qoder.com.cn/api/v2/quota/usage");
     expect(getQoderRefreshURL("cn")).toBe("https://gateway.qoder.com.cn/algo/api/v3/user/refresh_token");
+  });
+
+  it("builds the unified login endpoints per site", () => {
+    // One device flow per site, each with its own client id and hosts.
+    expect(getQoderRegionConfig("global").clientId).toBe("732aef47-9cf2-46a2-95fe-4cebb5d0d1fa");
+    expect(getQoderRegionConfig("cn").clientId).toBe("e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb");
+    expect(getQoderRegionConfig("global").deviceChat).toBe(false);
+    expect(getQoderRegionConfig("cn").deviceChat).toBe(true);
+
+    const globalLogin = getQoderDeviceLoginURL("global", "challenge", "machine-1", "nonce-1");
+    expect(globalLogin).toContain("https://qoder.com/device/selectAccounts?");
+    expect(globalLogin).toContain("client_id=732aef47-9cf2-46a2-95fe-4cebb5d0d1fa");
+    const cnLogin = getQoderDeviceLoginURL("cn", "challenge", "machine-1", "nonce-1");
+    expect(cnLogin).toContain("https://qoder.cn/device/selectAccounts?");
+    expect(cnLogin).toContain("client_id=e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb");
+
+    expect(getQoderDevicePollURL("cn", "nonce-1", "verifier-1")).toBe(
+      "https://openapi.qoder.com.cn/api/v1/deviceToken/poll?nonce=nonce-1&verifier=verifier-1&challenge_method=S256",
+    );
+    expect(getQoderJobTokenURL("global")).toBe("https://openapi.qoder.sh/api/v1/me/jobToken");
+    expect(getQoderJobTokenURL("cn")).toBe("https://openapi.qoder.com.cn/api/v1/me/jobToken");
+    expect(getQoderJobRefreshURL("global")).toBe("https://openapi.qoder.sh/api/v1/jobToken/refresh");
+    expect(getQoderJobRefreshURL("cn")).toBe("https://openapi.qoder.com.cn/api/v1/jobToken/refresh");
+    expect(getQoderDeviceRefreshURL("global")).toBe("https://openapi.qoder.sh/api/v1/deviceToken/refresh");
+    expect(getQoderDeviceRefreshURL("cn")).toBe("https://openapi.qoder.com.cn/api/v1/deviceToken/refresh");
   });
 
   it("routes only chat through the resolved chat node", () => {

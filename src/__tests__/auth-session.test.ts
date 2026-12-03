@@ -1,0 +1,251 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parseDeviceTokenExpiry, parseJobTokenExpiry } from "../auth/expiry.js";
+import {
+  clearQoderSessionCaches,
+  isLapsedAuthError,
+  normalizeSession,
+  type QoderSession,
+  refreshSession,
+  SignInGone,
+} from "../auth/session.js";
+
+function jobSession(overrides: Partial<QoderSession> = {}): QoderSession {
+  return {
+    access: "jt-old",
+    refresh: "jrt-old",
+    expires: Date.now() + 3600000,
+    userID: "user-1",
+    email: "test@example.com",
+    name: "Test User",
+    machineID: "machine-1",
+    ...overrides,
+  } as QoderSession;
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status });
+}
+
+beforeEach(() => {
+  clearQoderSessionCaches();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  clearQoderSessionCaches();
+});
+
+// ── Expiry parsing ───────────────────────────────────────────────────────
+
+describe("parseJobTokenExpiry", () => {
+  it("prefers expire_time as a date, then epoch seconds, then expires_in ms", () => {
+    const future = new Date(Date.now() + 2 * 3600000).toISOString();
+    expect(parseJobTokenExpiry({ expire_time: future })).toBe(Date.parse(future));
+    const epochSeconds = Math.floor((Date.now() + 3600000) / 1000);
+    expect(parseJobTokenExpiry({ expires_at: epochSeconds })).toBe(epochSeconds * 1000);
+    const before = Date.now();
+    const at = parseJobTokenExpiry({ expires_in: 86400000 });
+    expect(at - before).toBeGreaterThanOrEqual(86400000 - 1000);
+    expect(at - before).toBeLessThanOrEqual(86400000 + 1000);
+  });
+
+  it("falls back to one day when Qoder says no end", () => {
+    const before = Date.now();
+    const at = parseJobTokenExpiry({});
+    expect(at - before).toBeGreaterThanOrEqual(24 * 3600000 - 1000);
+  });
+
+  it("ignores an end already past", () => {
+    const before = Date.now();
+    const at = parseJobTokenExpiry({ expires_at: "2020-01-01T00:00:00Z", expires_in: 3600000 });
+    expect(at - before).toBeGreaterThanOrEqual(3600000 - 1000);
+  });
+});
+
+describe("parseDeviceTokenExpiry", () => {
+  it("reads expires_in as seconds, not milliseconds", () => {
+    const before = Date.now();
+    const at = parseDeviceTokenExpiry({ expires_in: 3600 });
+    expect(at - before).toBeGreaterThanOrEqual(3600000 - 1000);
+    expect(at - before).toBeLessThanOrEqual(3600000 + 1000);
+  });
+});
+
+// ── normalizeSession ─────────────────────────────────────────────────────
+
+describe("normalizeSession", () => {
+  it("unpacks a legacy PAT refresh string into a PAT session", () => {
+    const session = normalizeSession({
+      access: "jt-1",
+      refresh: "pat|pt-secret|jrt-1|user-1|machine-1",
+      expires: 0,
+    } as never);
+    expect(session.refresh).toBe("jrt-1");
+    expect(session.pat).toBe("pt-secret");
+    expect(session.patAuth).toBe(true);
+    expect(session.userID).toBe("user-1");
+  });
+
+  it("unpacks a legacy device refresh string into a deviceChat session", () => {
+    const session = normalizeSession({
+      access: "dt-1",
+      refresh: "dt-refresh|user-1|machine-1",
+      expires: 0,
+    } as never);
+    expect(session.refresh).toBe("dt-refresh");
+    expect(session.deviceToken).toBe("dt-1");
+    expect(session.deviceRefresh).toBe("dt-refresh");
+    expect(session.deviceChat).toBe(true);
+    expect(session.legacyDevice).toBe(true);
+  });
+
+  it("leaves a unified session untouched", () => {
+    const session = jobSession({ deviceToken: "dt-1", pat: "pt-1", patAuth: true });
+    expect(normalizeSession(session)).toEqual(session);
+  });
+});
+
+// ── isLapsedAuthError ────────────────────────────────────────────────────
+
+describe("isLapsedAuthError", () => {
+  it("matches code 105 and 'Login expired', but not 10605", () => {
+    expect(isLapsedAuthError(new Error('{"code":"105","message":"Login expired"}'))).toBe(true);
+    expect(isLapsedAuthError(new Error("Qoder API request failed: 403 Forbidden. Response: Login expired"))).toBe(true);
+    expect(isLapsedAuthError(new Error("Qoder model is busy (10605 RESOURCE_LIMIT)"))).toBe(false);
+    expect(isLapsedAuthError(new Error("Qoder API request failed: 500"))).toBe(false);
+  });
+});
+
+// ── refreshSession ───────────────────────────────────────────────────────
+
+describe("refreshSession", () => {
+  it("renews a job token through /api/v1/jobToken/refresh", async () => {
+    const fetchMock = vi.fn(async (url: unknown, init?: { body?: unknown }) => {
+      expect(String(url)).toBe("https://openapi.qoder.sh/api/v1/jobToken/refresh");
+      expect(JSON.parse(String(init?.body))).toEqual({ refresh_token: "jrt-old" });
+      return jsonResponse({ token: "jt-new", refresh_token: "jrt-new", expires_in: 86400000 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const renewed = await refreshSession(jobSession(), "global");
+
+    expect(renewed.access).toBe("jt-new");
+    expect(renewed.refresh).toBe("jrt-new");
+    expect(renewed.expires).toBeGreaterThan(Date.now());
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-exchanges the PAT when the job refresh lapses", async () => {
+    const fetchMock = vi.fn(async (url: unknown) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/jobToken/refresh")) return jsonResponse({ message: "expired" }, 401);
+      if (u.endsWith("/api/v1/jobToken/exchange"))
+        return jsonResponse({ token: "jt-pat", refresh_token: "jrt-pat", expires_in: 86400000 });
+      if (u.endsWith("/api/v1/userinfo"))
+        return jsonResponse({ id: "user-1", email: "test@example.com", name: "Test User" });
+      throw new Error(`unexpected fetch ${u}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const renewed = await refreshSession(jobSession({ pat: "pt-abc", patAuth: true }), "global");
+
+    expect(renewed.access).toBe("jt-pat");
+    expect(renewed.refresh).toBe("jrt-pat");
+    expect(renewed.pat).toBe("pt-abc");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("throws SignInGone when the job refresh lapses with no PAT and no device token", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ message: "expired" }, 401)),
+    );
+
+    await expect(refreshSession(jobSession(), "global")).rejects.toBeInstanceOf(SignInGone);
+    await expect(refreshSession(jobSession(), "global")).rejects.toMatchObject({ expired: true });
+  });
+
+  it("renews a deviceChat session through /api/v1/deviceToken/refresh", async () => {
+    const fetchMock = vi.fn(async (url: unknown) => {
+      expect(String(url)).toBe("https://openapi.qoder.com.cn/api/v1/deviceToken/refresh");
+      return jsonResponse({ token: "dt-new", refresh_token: "drt-new", expires_in: 3600 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const renewed = await refreshSession(
+      jobSession({
+        access: "dt-old",
+        refresh: "drt-old",
+        deviceToken: "dt-old",
+        deviceRefresh: "drt-old",
+        deviceChat: true,
+      }),
+      "cn",
+    );
+
+    expect(renewed.access).toBe("dt-new");
+    expect(renewed.deviceToken).toBe("dt-new");
+    expect(renewed.deviceRefresh).toBe("drt-new");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("trades a legacy device login for a job token on its first refresh", async () => {
+    const fetchMock = vi.fn(async (url: unknown) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/me/jobToken"))
+        return jsonResponse({ token: "jt-traded", refresh_token: "jrt-traded", expires_in: 86400000 });
+      throw new Error(`unexpected fetch ${u}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const legacy = normalizeSession({
+      access: "dt-legacy",
+      refresh: "drt-legacy|user-1|machine-1",
+      expires: 0,
+    } as never);
+    const renewed = await refreshSession(legacy, "global");
+
+    expect(renewed.access).toBe("jt-traded");
+    expect(renewed.refresh).toBe("jrt-traded");
+    expect(renewed.deviceChat).toBe(false);
+    expect(renewed.deviceToken).toBe("dt-legacy");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares one in-flight renewal between concurrent callers", async () => {
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        calls++;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return jsonResponse({ token: "jt-new", refresh_token: "jrt-new", expires_in: 86400000 });
+      }),
+    );
+
+    const [a, b] = await Promise.all([refreshSession(jobSession(), "global"), refreshSession(jobSession(), "global")]);
+
+    expect(a.access).toBe("jt-new");
+    expect(b.access).toBe("jt-new");
+    expect(calls).toBe(1);
+  });
+
+  it("does not spend a refresh token twice: a stale credential follows the renewal", async () => {
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        calls++;
+        return jsonResponse({ token: "jt-new", refresh_token: "jrt-new", expires_in: 86400000 });
+      }),
+    );
+
+    const first = await refreshSession(jobSession(), "global");
+    expect(first.access).toBe("jt-new");
+    // The same stale credential again: the spent token's renewal is reused.
+    const second = await refreshSession(jobSession(), "global");
+    expect(second.access).toBe("jt-new");
+    expect(calls).toBe(1);
+  });
+});
