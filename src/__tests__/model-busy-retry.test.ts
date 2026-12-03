@@ -392,9 +392,7 @@ describe("streamQoder model-busy recovery", () => {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     expect(firstBody.request_set_id as string).toMatch(uuid);
     const chatHeaders = (calls[0][1] as RequestInit | undefined)?.headers as Record<string, string>;
-    expect(chatHeaders).toEqual(
-      expect.objectContaining({ "Cosy-Scene": "assistant", "Login-Version": "v2" }),
-    );
+    expect(chatHeaders).toEqual(expect.objectContaining({ "Cosy-Scene": "assistant", "Login-Version": "v2" }));
     const pollHeaders = (calls[1][1] as RequestInit | undefined)?.headers as Record<string, string>;
     expect(pollHeaders).toEqual(
       expect.objectContaining({
