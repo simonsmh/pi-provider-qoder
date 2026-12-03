@@ -361,22 +361,93 @@ describe("streamQoder model-busy recovery", () => {
     expect(errorOf(events).errorMessage).toMatch(/attempts=3/);
   });
 
-  it("surfaces a real queue as a host-schedulable error instead of a bare 403", async () => {
+  it("waits out a real queue like the official CLI, then re-sends and streams", async () => {
+    const queueReady = JSON.stringify({
+      isQueued: false,
+      serviceAvailable: true,
+      modelKey: "ultimate",
+      queueType: "p2",
+      queueCount: 0,
+      retryAfterSeconds: 0,
+    });
     globalThis.fetch = mockFetchSequence([
       busySse({ isQueued: true, waitTime: 367, retryAfterSeconds: 30, queueCount: 454, queueType: "p2" }),
+      queueReady,
       SUCCESS_SSE,
     ]);
     const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+
+    // chat POST, one queue/status poll, chat re-send.
+    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(3);
+    const calls = vi.mocked(globalThis.fetch).mock.calls;
+    const firstBody = decodeRequestBody(calls[0][1]);
+    expect(calls[1][0] as string).toContain("algo/api/v2/service/ask/queue/status");
+    expect(calls[1][0] as string).toContain(`requestSetId=${firstBody.request_set_id}`);
+    expect(calls[1][0] as string).toContain("modelKey=ultimate");
+    expect(calls[1][0] as string).toContain("queueType=p2");
+    const secondBody = decodeRequestBody(calls[2][1]);
+    expect(secondBody.request_set_id).toBe(firstBody.request_set_id);
+    expect(doneOf(events).content.find((c) => c.type === "text")).toMatchObject({ text: "pong" });
+    expect(events.filter((e) => e.type === "start")).toHaveLength(1);
+  });
+
+  it("ends a queue that never drains as a host-schedulable error instead of a bare 403", async () => {
+    vi.useFakeTimers();
+    const queueStuck = JSON.stringify({
+      isQueued: true,
+      serviceAvailable: true,
+      modelKey: "ultimate",
+      queueType: "p2",
+      queueCount: 454,
+      retryAfterSeconds: 30,
+      waitTime: 367,
+    });
+    globalThis.fetch = mockFetchSequence([
+      busySse({ isQueued: true, waitTime: 367, retryAfterSeconds: 30, queueCount: 454, queueType: "p2" }),
+      queueStuck,
+    ]);
+    const pending = consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+
+    // 10-minute queue budget at 30s polls: 1 chat POST + 20 status polls.
+    await vi.advanceTimersByTimeAsync(600_000);
+    const events = await pending;
     const message = errorOf(events);
 
-    // Not retried in-line: the wait belongs to the host's retry policy.
-    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(21);
     expect(message.errorMessage).toMatch(/request queued/);
     expect(message.errorMessage).toMatch(/454 ahead/);
     expect(message.errorMessage).toMatch(/p2/);
     expect(message.errorMessage).toMatch(/retry-after-ms=367000/);
     expect(message.errorMessage).not.toMatch(/403/);
     expect(isRetryableAssistantError(message)).toBe(true);
+  });
+
+  it("aborts while waiting in the queue", async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const queueStuck = JSON.stringify({
+      isQueued: true,
+      serviceAvailable: true,
+      modelKey: "ultimate",
+      queueType: "p2",
+      queueCount: 1,
+      retryAfterSeconds: 30,
+      waitTime: 60,
+    });
+    globalThis.fetch = mockFetchSequence([
+      busySse({ isQueued: true, waitTime: 60, retryAfterSeconds: 30, queueCount: 1, queueType: "p2" }),
+      queueStuck,
+    ]);
+    const pending = consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake", signal: controller.signal }));
+
+    await vi.advanceTimersByTimeAsync(100);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(5000);
+    const events = await pending;
+
+    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(2);
+    expect(events.filter((e) => e.type === "error")).toHaveLength(1);
+    expect(errorOf(events).stopReason).toBe("aborted");
   });
 
   it("keeps the previous behavior when only subCode matches", async () => {
