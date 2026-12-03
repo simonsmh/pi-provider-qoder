@@ -17,8 +17,9 @@ import {
 } from "@earendil-works/pi-ai";
 import { getCachedCredentials, resolveQoderIdentity, saveCredentialsToAuthFile } from "../auth/oauth.js";
 import { isLapsedAuthError, refreshSession } from "../auth/session.js";
-import { getCachedModelConfig, MAX_OUTPUT_TOKENS } from "../catalog.js";
+import { contextWindowFromCatalog, getCachedModelConfig, MAX_OUTPUT_TOKENS } from "../catalog.js";
 import { buildAuthHeaders, getMachineId } from "../cosy.js";
+import { getGatewayCosyVersion } from "../cosy-version.js";
 import { applyQoderCredits } from "../credits.js";
 import { rememberChatBaseUrl, rotateChatEndpoint } from "../endpoints.js";
 import { getQoderChatBaseUrl, getQoderChatURL, getQoderRegionConfig } from "../region.js";
@@ -46,6 +47,20 @@ const MODEL_BUSY_CODE = "10605";
 const DEFAULT_MODEL_BUSY_RETRIES = 2;
 const MAX_MODEL_BUSY_RETRIES = 10;
 const MODEL_BUSY_MAX_WAIT_MS = 5_000;
+
+/**
+ * Static client-identity headers the official CLI sends on agent-chat calls
+ * (observed live from @qoder-ai/qodercli 1.1.104): the scene, the business
+ * product/type and the login version. The queue/status poll sends the same
+ * four, plus a fresh X-Request-ID and the X-Session-ID the chat POST does
+ * not carry — those two live at the call site, not here.
+ */
+const QODER_CLI_CHAT_HEADERS = {
+  "Cosy-Scene": "assistant",
+  "Cosy-Business-Product": "cli",
+  "Cosy-Business-Type": "agent",
+  "Login-Version": "v2",
+} as const;
 
 /**
  * Qoder tracks the daily chat allowance per node, so an account can exhaust it
@@ -367,35 +382,6 @@ function stableHash(prefix: string, ...inputs: string[]): string {
   return hash.digest("hex").slice(0, 16);
 }
 
-function stableChatRecordID(
-  model: string,
-  messages: Array<{ role?: string; content?: unknown }>,
-  tools: unknown,
-  maxTokens: number,
-): string {
-  const hash = crypto.createHash("sha256");
-  hash.update("qoder-record");
-  hash.update("\0");
-  hash.update(model);
-  for (const msg of messages) {
-    if (msg?.role) {
-      hash.update("\0");
-      hash.update(msg.role);
-    }
-    if (msg?.content) {
-      hash.update("\0");
-      hash.update(typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content));
-    }
-  }
-  if (tools) {
-    hash.update("\0");
-    hash.update(JSON.stringify(tools));
-  }
-  hash.update("\0");
-  hash.update(`mt=${maxTokens}`);
-  return hash.digest("hex").slice(0, 16);
-}
-
 function contentToText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -623,7 +609,9 @@ export function streamQoder(
       // schema, and it free-forms ChatML tool calls as plain text that never
       // execute — the regression this fixes.
       const toolsRaw = resolved.tools.length > 0 ? transformTools(resolved.tools) : undefined;
-      const recordID = stableChatRecordID(qoderModel, normalizedMessages, toolsRaw, maxTokens);
+      // The official CLI uses one fresh UUID per request for request_set_id
+      // (and chat_record_id); the queue/status poll keys off that same id.
+      const recordID = crypto.randomUUID();
 
       // Map pi's thinking level (options.reasoning) to Qoder's request fields.
       // Confirmed from @qoder-ai/qodercli: the chat body carries `reasoning_effort`
@@ -652,9 +640,22 @@ export function streamQoder(
 
       // `undefined` here (explicit off, omitted level, or clamped to off) means
       // "disable thinking"; the else branch below turns it into the wire signals.
+      // NOTE: an omitted level is deliberately NOT defaulted to the model's
+      // default effort here, even though the official CLI sends medium:
+      // pi resolves an explicit "off" to `reasoning: undefined`, so an
+      // omitted level is ambiguous between "user turned thinking off" and
+      // "host never set a level", and defaulting would override an explicit
+      // off. The CLI's medium default lives in the CLI, not the protocol.
       const clamped = !explicitlyOff && requestedLevel ? clampThinkingLevel(model, requestedLevel) : undefined;
       const reasoningLevel = clamped === "off" ? undefined : clamped;
-      const parameters: Record<string, unknown> = { max_tokens: maxTokens };
+      const parameters: Record<string, unknown> = {
+        max_tokens: maxTokens,
+        // The official CLI reports its context window here (200000 for
+        // Qwen3.8-Flash, its default context). We report the window this
+        // client actually uses — the largest the catalog advertises — so a
+        // long prompt is not silently capped at the CLI's default.
+        context_length: contextWindowFromCatalog(modelConfig),
+      };
       if (reasoningLevel) {
         parameters.enable_thinking = true;
         // Effort-based models advertise concrete effort names in the map
@@ -732,10 +733,14 @@ export function streamQoder(
         model_config: reasoningLevel ? modelConfig : { ...modelConfig, is_reasoning: false },
         business: {
           product: "cli",
-          version: "1.0.0",
+          // The official CLI reports its own version here (1.1.104 in the
+          // capture); the bundled "1.0.0" was never a real CLI version.
+          version: getGatewayCosyVersion(),
           type: "agent",
           stage: "start",
-          id: crypto.randomUUID(),
+          // The CLI reuses the request_set_id as the business id.
+          id: recordID,
+          model_key: qoderModel,
           name: lastUserText.substring(0, 30),
           begin_at: Date.now(),
         },
@@ -819,6 +824,7 @@ export function streamQoder(
             "Accept-Encoding": "identity",
             "X-Model-Key": qoderModel,
             "X-Model-Source": modelSource,
+            ...QODER_CLI_CHAT_HEADERS,
             ...headers,
           },
           body: encodedBytes as unknown as BodyInit,
@@ -935,6 +941,8 @@ export function streamQoder(
                         modelKey: qoderModel,
                         queueType: busy.queueType,
                         buildHeaders: (url) => ({
+                          "Content-Type": "application/json",
+                          ...QODER_CLI_CHAT_HEADERS,
                           ...buildAuthHeaders(null, url, {
                             userID,
                             authToken: chatToken,
@@ -943,6 +951,10 @@ export function streamQoder(
                             machineID,
                           }),
                           "X-Model-Key": qoderModel,
+                          // The chat POST does not carry these; the queue
+                          // poll does (observed on the CLI's status GET).
+                          "X-Request-ID": crypto.randomUUID(),
+                          "X-Session-ID": sessionID,
                         }),
                         signal: options?.signal,
                         maxWaitMs: remainingQueueMs,

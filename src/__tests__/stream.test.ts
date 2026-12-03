@@ -242,6 +242,42 @@ describe("streamQoder", () => {
     expect(saveCredentialsToAuthFile).toHaveBeenCalledWith("qoder", expect.objectContaining({ access: "jt-new" }));
   });
 
+  it("mirrors the official CLI's business block, ids, context length and chat headers", async () => {
+    globalThis.fetch = mockFetch(SUCCESS_SSE);
+    await consume(streamQoder(makeModel("qoder", "Ultimate"), makeContext(), { apiKey: "fake" }));
+
+    const init = vi.mocked(globalThis.fetch).mock.calls[0][1];
+    const headers = init?.headers as Record<string, string>;
+    // Static client-identity headers the CLI sends on agent-chat calls.
+    expect(headers).toEqual(
+      expect.objectContaining({
+        "Cosy-Scene": "assistant",
+        "Cosy-Business-Product": "cli",
+        "Cosy-Business-Type": "agent",
+        "Login-Version": "v2",
+      }),
+    );
+    // The chat POST does not carry the queue poll's per-request ids.
+    expect(headers["X-Request-ID"]).toBeUndefined();
+    expect(headers["X-Session-ID"]).toBeUndefined();
+
+    const body = decodeQoderBody(init);
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    expect(body.request_id as string).toMatch(uuid);
+    expect(body.chat_record_id as string).toMatch(uuid);
+    expect(body.request_set_id as string).toMatch(uuid);
+    // session_id keeps its stable hash prefix (prompt-cache affinity across
+    // turns in one agent session) in front of a fresh UUID; the CLI, with no
+    // cross-turn session, sends a bare UUID instead.
+    expect(body.session_id as string).toMatch(/^[0-9a-f]{16}-[0-9a-f-]{36}$/);
+    const business = body.business as Record<string, unknown>;
+    expect(business.version).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(business.id).toBe(body.request_set_id);
+    expect(business.model_key).toBe("ultimate");
+    const parameters = body.parameters as Record<string, unknown>;
+    expect(parameters.context_length).toBe(1000000);
+  });
+
   it("sends the internal upstream key for a friendly model id", async () => {
     globalThis.fetch = mockFetch(SUCCESS_SSE);
     await consume(streamQoder(makeModel("qoder", "Ultimate"), makeContext(), { apiKey: "fake" }));

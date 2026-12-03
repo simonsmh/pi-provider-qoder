@@ -387,6 +387,22 @@ describe("streamQoder model-busy recovery", () => {
     expect(calls[1][0] as string).toContain("queueType=p2");
     const secondBody = decodeRequestBody(calls[2][1]);
     expect(secondBody.request_set_id).toBe(firstBody.request_set_id);
+    // The CLI sends UUIDs for its ids and static client-identity headers on
+    // both the chat POST and the queue/status poll.
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    expect(firstBody.request_set_id as string).toMatch(uuid);
+    const chatHeaders = (calls[0][1] as RequestInit | undefined)?.headers as Record<string, string>;
+    expect(chatHeaders).toEqual(expect.objectContaining({ "Cosy-Scene": "assistant", "Login-Version": "v2" }));
+    const pollHeaders = (calls[1][1] as RequestInit | undefined)?.headers as Record<string, string>;
+    expect(pollHeaders).toEqual(
+      expect.objectContaining({
+        "Cosy-Scene": "assistant",
+        "Cosy-Business-Product": "cli",
+        "Login-Version": "v2",
+        "X-Session-ID": secondBody.session_id,
+      }),
+    );
+    expect(pollHeaders["X-Request-ID"] as string).toMatch(uuid);
     expect(doneOf(events).content.find((c) => c.type === "text")).toMatchObject({ text: "pong" });
     expect(events.filter((e) => e.type === "start")).toHaveLength(1);
   });
