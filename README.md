@@ -33,11 +33,20 @@ Both providers register together.
 ### `qoder-cn` (China)
 
 - `https://gateway.qoder.com.cn/`
-- Login: `/login qoder-cn` (PAT only)
+- Login: `/login qoder-cn` (browser OAuth or PAT)
 - PAT page: https://qoder.com.cn/account/integrations
 - Env (first match): `QODERCN_API_KEY`, `QODERCN_PERSONAL_ACCESS_TOKEN`, `QODERCN_PAT`
 
 A PAT (`pt-...`) is exchanged for a job token. Setting any of those env vars logs the provider in at startup.
+
+Both providers share one login implementation: a PAT prompt first, then the
+PKCE device flow on the site's own hosts. The device flow trades the device
+token for a job token, which is the chat token; the device token is kept
+alongside it for usage reads. Qoder CN's CLI chats on the device token
+itself, so when Qoder refuses the trade there the session chats on the
+device token instead of failing login. A chat answered `401/403 "Login
+expired" (105)` is renewed once and retried; a job refresh that lapses
+falls back to re-exchanging the stored PAT.
 
 ## Models
 

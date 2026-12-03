@@ -1,12 +1,20 @@
 import type { OAuthCredentials } from "@earendil-works/pi-ai";
 import { getMachineId, QODER_CLIENT_TYPE, QODER_OPENAPI_COSY_VERSION } from "../cosy.js";
 import { getQoderExchangeURL, getQoderRegionConfig, getQoderUserInfoURL, type QoderMode } from "../region.js";
+import { parseJobTokenExpiry } from "./expiry.js";
+import type { QoderSession } from "./session.js";
 
 const UA = "pi-provider-qoder";
 
 /**
- * Marker prefix used in the credential `refresh` field to identify PAT-based
- * credentials. Layout: `pat|<personalToken>|<jobRefreshToken>|<userID>|<machineID>`
+ * Marker prefix used in the credential `refresh` field by releases before
+ * the unified session. Layout: `pat|<personalToken>|<jobRefreshToken>|<userID>|<machineID>`
+ *
+ * New credentials no longer pack the PAT into `refresh`: the job refresh
+ * token is `refresh` and the PAT lives in the session's own `pat` field,
+ * as in magpie's credential (`patAuth` + `pat`). These helpers stay for
+ * reading stored credentials written by older releases; see
+ * `normalizeSession` in session.ts.
  */
 export const PAT_REFRESH_PREFIX = "pat";
 
@@ -79,19 +87,10 @@ export async function exchangeJobToken(pat: string, mode: QoderMode): Promise<Pa
     throw new Error("Qoder PAT exchange returned no job token");
   }
 
-  let expiresAt = Date.now() + 24 * 60 * 60 * 1000;
-  if (data.expires_at) {
-    const parsed = Date.parse(data.expires_at);
-    if (!Number.isNaN(parsed)) expiresAt = parsed;
-  } else if (data.expires_in) {
-    // expires_in is in milliseconds per the observed API response.
-    expiresAt = Date.now() + data.expires_in;
-  }
-
   return {
     jobToken: data.token,
     jobRefreshToken: data.refresh_token || "",
-    expiresAt,
+    expiresAt: parseJobTokenExpiry(data),
   };
 }
 
@@ -130,8 +129,10 @@ export async function fetchUserInfo(
 
 /**
  * Build full Qoder credentials from a Personal Access Token.
- * Exchanges the PAT for a job token, resolves identity, and encodes the PAT
- * into the refresh field so the token can be re-exchanged on expiry.
+ * Exchanges the PAT for a job token, resolves identity, and keeps the PAT
+ * in the session's own `pat` field so the token can be re-exchanged on
+ * expiry. `refresh` is the job refresh token itself — the PAT is never
+ * packed into it anymore.
  */
 export async function credentialsFromPat(pat: string, mode: QoderMode): Promise<OAuthCredentials> {
   const region = getQoderRegionConfig(mode);
@@ -140,12 +141,14 @@ export async function credentialsFromPat(pat: string, mode: QoderMode): Promise<
   const machineID = getMachineId();
 
   return {
-    refresh: encodePatRefresh(pat, jobRefreshToken, userID, machineID),
+    refresh: jobRefreshToken,
     access: jobToken,
     expires: expiresAt - 5 * 60 * 1000, // 5 min buffer
     userID,
     email: email || region.userEmailFallback,
     name: name || region.userNameFallback,
     machineID,
-  } as OAuthCredentials;
+    pat,
+    patAuth: true,
+  } as QoderSession;
 }

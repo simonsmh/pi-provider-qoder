@@ -15,7 +15,8 @@ import {
   type ToolCall,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { resolveQoderIdentity } from "../auth/oauth.js";
+import { getCachedCredentials, resolveQoderIdentity, saveCredentialsToAuthFile } from "../auth/oauth.js";
+import { isLapsedAuthError, refreshSession } from "../auth/session.js";
 import { getCachedModelConfig, MAX_OUTPUT_TOKENS } from "../catalog.js";
 import { buildAuthHeaders, getMachineId } from "../cosy.js";
 import { applyQoderCredits } from "../credits.js";
@@ -539,7 +540,7 @@ export function streamQoder(
     try {
       const providerMode = model.provider === "qoder-cn" ? "cn" : "global";
       const region = getQoderRegionConfig(providerMode);
-      const accessToken = options?.apiKey;
+      let accessToken = options?.apiKey;
       if (!accessToken) {
         throw new Error(
           providerMode === "cn"
@@ -777,6 +778,10 @@ export function streamQoder(
 
       // Exactly one `start` per logical stream: recovery retries reuse it.
       stream.push({ type: "start", partial: output });
+
+      // Whether this turn already spent its one lapsed-auth renewal (see the
+      // relogin branch in the retry loop below).
+      let relogged = false;
 
       const runAttempt = async (): Promise<void> => {
         // Reset every mutable output field BEFORE the request: a failed attempt
@@ -1279,6 +1284,40 @@ export function streamQoder(
           }
           return;
         } catch (e) {
+          // A chat Qoder answers 401/403 "Login expired" (105) is sent again
+          // once, after one renewal — magpie's `relogin`, bounded here to a
+          // single retry per turn and only before any model output, so a
+          // retry never duplicates streamed text. The renewal runs on the
+          // stored session (auth.json); under OMP the host owns the
+          // credentials in agent.db instead, so there is nothing to renew
+          // from here and the original error stands.
+          if (!relogged && output.content.length === 0 && isLapsedAuthError(e)) {
+            const stored = getCachedCredentials("", model.provider);
+            if (stored?.access) {
+              try {
+                const renewed = await refreshSession(stored, providerMode);
+                if (renewed.access && renewed.access !== accessToken) {
+                  accessToken = renewed.access;
+                  saveCredentialsToAuthFile(model.provider, renewed);
+                  relogged = true;
+                  const nextId = crypto.randomUUID();
+                  reqBody.request_id = nextId;
+                  reqBody.chat_record_id = nextId;
+                  encodedBytes = qoderEncodeBody(Buffer.from(JSON.stringify(reqBody)));
+                  headers = buildAuthHeaders(encodedBytes, chatURL, {
+                    userID,
+                    authToken: accessToken,
+                    name,
+                    email,
+                    machineID,
+                  });
+                  continue;
+                }
+              } catch {
+                // Renewal failed: fall through to the original error.
+              }
+            }
+          }
           if (e instanceof QoderDailyChatLimitError) {
             if (!e.sawModelOutput && chatEndpointSwitches < MAX_CHAT_ENDPOINT_SWITCHES) {
               const nextBase = await rotateChatEndpoint(

@@ -1,13 +1,6 @@
-import crypto from "node:crypto";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
-import { getMachineId } from "../cosy.js";
-import {
-  getQoderDeviceLoginURL,
-  getQoderDevicePollURL,
-  getQoderRegionConfig,
-  getQoderUserInfoURL,
-  type QoderMode,
-} from "../region.js";
+import { getQoderRegionConfig, type QoderMode } from "../region.js";
+import { runDeviceFlow } from "./device.js";
 import { credentialsFromPat } from "./pat.js";
 
 type PromptFn = (p: { message: string; placeholder?: string; allowEmpty?: boolean }) => Promise<string>;
@@ -24,25 +17,15 @@ function getSignal(callbacks: OAuthLoginCallbacks): AbortSignal | undefined {
   return (callbacks as unknown as { signal?: AbortSignal }).signal;
 }
 
-export function generatePKCE() {
-  const codeVerifier = crypto.randomBytes(32).toString("base64url");
-  const codeChallenge = crypto.createHash("sha256").update(codeVerifier).digest("base64url");
-  return { codeVerifier, codeChallenge };
-}
-
-function parseExpiresAt(s?: string, expiresInSeconds?: number): number {
-  if (s) {
-    const t = Date.parse(s);
-    if (!Number.isNaN(t)) return t;
-    const ms = Number.parseInt(s, 10);
-    if (!Number.isNaN(ms) && ms > 0) return ms;
-  }
-  if (expiresInSeconds && expiresInSeconds > 0) {
-    return Date.now() + expiresInSeconds * 1000;
-  }
-  return Date.now() + 30 * 24 * 60 * 60 * 1000; // default 30 days
-}
-
+/**
+ * The one interactive login, the same on both sites: a PAT first, then the
+ * PKCE device flow. Qoder CN used to be PAT-only here ("browser login is
+ * not supported"), but its site speaks the same device flow on its own
+ * hosts with its own client id — magpie's `deviceSignIn` runs it for
+ * qoder-cn, and its CLI does too — so the CN branch that threw is gone.
+ * The device flow itself lives in device.ts; this file only owns the
+ * host's prompt/progress/cancel plumbing.
+ */
 export async function interactiveLogin(callbacks: OAuthLoginCallbacks, mode: QoderMode): Promise<OAuthCredentials> {
   const region = getQoderRegionConfig(mode);
   // pi drives this via its built-in LoginDialog, which wires onPrompt/onAuth/
@@ -51,9 +34,7 @@ export async function interactiveLogin(callbacks: OAuthLoginCallbacks, mode: Qod
   // leave onPrompt unable to receive keystrokes).
   const prompt = getPrompt(callbacks);
   const pat = await prompt({
-    message: !region.supportsBrowserLogin
-      ? "Paste a Qoder CN Personal Access Token, or leave empty to cancel"
-      : "Paste a Qoder Personal Access Token (pt-...), or leave empty for browser login",
+    message: `Paste a ${region.name} Personal Access Token (pt-...), or leave empty for browser login`,
     placeholder: "pt-...",
     allowEmpty: true,
   });
@@ -62,14 +43,12 @@ export async function interactiveLogin(callbacks: OAuthLoginCallbacks, mode: Qod
     return patLogin(callbacks, pat.trim(), mode);
   }
 
-  if (!region.supportsBrowserLogin) {
-    throw new Error(
-      `Qoder CN browser login is not supported here. Paste a Qoder CN PAT from ${region.patManageUrl} or set QODERCN_PERSONAL_ACCESS_TOKEN.`,
-    );
-  }
-
   if (getSignal(callbacks)?.aborted) throw new Error("Login cancelled");
-  return runDeviceFlow(callbacks);
+  return runDeviceFlow(mode, {
+    onAuth: (callbacks as unknown as { onAuth: (info: { url: string; instructions: string }) => void }).onAuth,
+    onProgress: getProgress(callbacks),
+    signal: getSignal(callbacks),
+  });
 }
 
 /** Prompt for a PAT (if not provided) and exchange it for full credentials. */
@@ -83,9 +62,7 @@ async function patLogin(
   if (!pat) {
     const prompt = getPrompt(callbacks);
     const entered = await prompt({
-      message: !region.supportsBrowserLogin
-        ? "Paste your Qoder CN Personal Access Token"
-        : "Paste your Qoder Personal Access Token (pt-...)",
+      message: `Paste your ${region.name} Personal Access Token`,
       placeholder: "pt-...",
       allowEmpty: false,
     });
@@ -99,122 +76,4 @@ async function patLogin(
   const creds = await credentialsFromPat(pat, mode);
   getProgress(callbacks)?.("Login successful!");
   return creds;
-}
-
-function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(signal.reason || new Error("Login cancelled"));
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal?.reason || new Error("Login cancelled"));
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-async function runDeviceFlow(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
-  const { codeVerifier, codeChallenge } = generatePKCE();
-  const nonce = crypto.randomUUID();
-  const machineID = getMachineId();
-
-  const verificationURI = getQoderDeviceLoginURL(codeChallenge, machineID, nonce);
-
-  getProgress(callbacks)?.("Please complete login in your browser...");
-
-  (callbacks as unknown as { onAuth: (info: { url: string; instructions: string }) => void }).onAuth({
-    url: verificationURI,
-    instructions: "Click to sign in with your Qoder account in the browser.",
-  });
-
-  const pollURL = getQoderDevicePollURL(nonce, codeVerifier);
-  const pollInterval = 2000;
-  const maxAttempts = 90; // 3 minutes
-
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (getSignal(callbacks)?.aborted) throw new Error("Login cancelled");
-    await abortableDelay(pollInterval, getSignal(callbacks));
-
-    try {
-      const response = await fetch(pollURL, {
-        method: "GET",
-        headers: {
-          Accept: "application/json",
-          "User-Agent": "pi-provider-qoder",
-        },
-        signal: getSignal(callbacks),
-      });
-
-      if (response.status === 202 || response.status === 404) {
-        // Pending
-        continue;
-      }
-
-      if (!response.ok) {
-        const errText = await response.text();
-        throw new Error(`Device token poll failed: ${response.status} ${response.statusText}. Response: ${errText}`);
-      }
-
-      const tokenData = (await response.json()) as {
-        token: string;
-        user_id: string;
-        refresh_token: string;
-        expires_at?: string;
-        expires_in?: number;
-      };
-
-      if (!tokenData.token) {
-        throw new Error("Device token poll returned empty access token");
-      }
-
-      const expireMs = parseExpiresAt(tokenData.expires_at, tokenData.expires_in);
-
-      // Fetch user info (best effort)
-      getProgress(callbacks)?.("Fetching user profile...");
-      let email = "";
-      let name = "";
-      try {
-        const userinfoRes = await fetch(getQoderUserInfoURL("global"), {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${tokenData.token}`,
-            Accept: "application/json",
-            "User-Agent": "pi-provider-qoder",
-          },
-        });
-        if (userinfoRes.ok) {
-          const userinfo = (await userinfoRes.json()) as {
-            email?: string;
-            name?: string;
-            username?: string;
-          };
-          email = userinfo.email || "";
-          name = userinfo.name || userinfo.username || "";
-        }
-      } catch {}
-
-      getProgress(callbacks)?.("Login successful!");
-
-      return {
-        refresh: `${tokenData.refresh_token}|${tokenData.user_id}|${machineID}`,
-        access: tokenData.token,
-        expires: expireMs - 5 * 60 * 1000, // 5 min buffer
-        userID: tokenData.user_id,
-        email,
-        name,
-        machineID,
-      } as OAuthCredentials;
-    } catch (e: unknown) {
-      const err = e as { name?: string };
-      if (err.name === "AbortError" || getSignal(callbacks)?.aborted) {
-        throw new Error("Login cancelled");
-      }
-      throw e;
-    }
-  }
-
-  throw new Error("Authorization timed out");
 }
