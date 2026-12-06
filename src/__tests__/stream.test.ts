@@ -16,6 +16,7 @@ import { getCachedCredentials, saveCredentialsToAuthFile } from "../auth/oauth.j
 import { clearQoderModelsMemCache } from "../catalog.js";
 import type { QoderUsage } from "../credits.js";
 import { resolveRequestContext, streamQoder } from "../protocol/stream.js";
+import { clearTelemetrySessionCache } from "../protocol/telemetry.js";
 import { loadLiveFixture } from "./live-fixture.js";
 
 // Pin the identity so the mocked fetch below only ever serves the chat request.
@@ -276,6 +277,26 @@ describe("streamQoder", () => {
     expect(business.model_key).toBe("ultimate");
     const parameters = body.parameters as Record<string, unknown>;
     expect(parameters.context_length).toBe(1000000);
+  });
+
+  it("reports session start and attempt finish like the official CLI", async () => {
+    // Telemetry is off by default in this suite (see setup.ts); opt in here.
+    delete process.env.QODER_DISABLE_TELEMETRY;
+    clearTelemetrySessionCache();
+    try {
+      globalThis.fetch = mockFetch(SUCCESS_SSE);
+      await consume(streamQoder(makeModel("qoder", "Ultimate"), makeContext(), { apiKey: "fake" }));
+      // The telemetry calls are fire-and-forget; let them land.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      const urls = vi.mocked(globalThis.fetch).mock.calls.map((call) => call[0] as string);
+      expect(urls.some((url) => url.endsWith("sash/api/v1/metrics/events"))).toBe(true);
+      expect(urls.some((url) => url.endsWith("service/ask/finish"))).toBe(true);
+      expect(urls.some((url) => url.endsWith("service/business/finish"))).toBe(true);
+    } finally {
+      process.env.QODER_DISABLE_TELEMETRY = "1";
+      clearTelemetrySessionCache();
+    }
   });
 
   it("sends the internal upstream key for a friendly model id", async () => {

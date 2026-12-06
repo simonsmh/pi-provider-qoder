@@ -21,7 +21,7 @@ export const QODER_OPENAPI_COSY_VERSION = "1.0.1";
 export const QODER_CLIENT_TYPE = "5";
 const QoderDataPolicy = "disagree";
 const QoderLoginVersion = "v2";
-const QoderMachineOS =
+export const QoderMachineOS =
   process.platform === "win32"
     ? process.arch === "arm64"
       ? "aarch64_windows"
