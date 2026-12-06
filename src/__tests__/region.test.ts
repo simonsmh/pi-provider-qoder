@@ -53,11 +53,13 @@ describe("Qoder regions", () => {
     expect(getQoderRegionConfig("cn").deviceChat).toBe(true);
 
     const globalLogin = getQoderDeviceLoginURL("global", "challenge", "machine-1", "nonce-1");
-    expect(globalLogin).toContain("https://qoder.com/device/selectAccounts?");
-    expect(globalLogin).toContain("client_id=e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb");
+    expect(globalLogin).toBe(
+      "https://qoder.com/device/selectAccounts?sourceType=CLI&challenge=challenge&challenge_method=S256&nonce=nonce-1&machine_id=machine-1&client_id=e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb",
+    );
     const cnLogin = getQoderDeviceLoginURL("cn", "challenge", "machine-1", "nonce-1");
-    expect(cnLogin).toContain("https://qoder.cn/device/selectAccounts?");
-    expect(cnLogin).toContain("client_id=e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb");
+    expect(cnLogin).toBe(
+      "https://qoder.cn/device/selectAccounts?sourceType=CLI&challenge=challenge&challenge_method=S256&nonce=nonce-1&machine_id=machine-1&client_id=e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb",
+    );
 
     expect(getQoderDevicePollURL("cn", "nonce-1", "verifier-1")).toBe(
       "https://openapi.qoder.com.cn/api/v1/deviceToken/poll?nonce=nonce-1&verifier=verifier-1&challenge_method=S256",
