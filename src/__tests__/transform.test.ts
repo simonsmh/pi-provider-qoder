@@ -92,6 +92,25 @@ describe("transformMessagesForQoder", () => {
     const result = transformMessagesForQoder(msgs);
     expect(result).toEqual([{ role: "user", content: "hello" }]);
   });
+  it("maps developer messages to user text", () => {
+    const msgs = [{ role: "developer", content: "injected notice" }] as unknown as Message[];
+    const result = transformMessagesForQoder(msgs);
+    expect(result).toEqual([{ role: "user", content: "injected notice" }]);
+  });
+
+  it("maps developer array content to user text", () => {
+    const msgs = [
+      {
+        role: "developer",
+        content: [
+          { type: "text", text: "part1" },
+          { type: "text", text: "part2" },
+        ],
+      },
+    ] as unknown as Message[];
+    const result = transformMessagesForQoder(msgs);
+    expect(result).toEqual([{ role: "user", content: "part1part2" }]);
+  });
 
   it("skips assistant messages with error stopReason", () => {
     const msgs = [

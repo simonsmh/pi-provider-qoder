@@ -107,7 +107,16 @@ export function transformMessagesForQoder(messages: Message[]): QoderMessage[] {
       continue;
     }
 
-    if (msg.role === "user") {
+    // Qoder's wire format accepts user/assistant/tool/system (see
+    // QoderMessage above), so a standard "developer" message would be
+    // dropped. Forward it as user text — the same mapping omp's built-in
+    // openai-completions adapter uses when supportsDeveloperRole is false
+    // (its devAsUser path). system is only verified to work as the leading
+    // message (see the system-injection fix), and these notices arrive
+    // mid-conversation. This pinned pi-ai Message type predates the
+    // developer role, hence the cast to string.
+    const role = msg.role as string;
+    if (role === "user" || role === "developer") {
       let content: QoderContent = "";
       if (typeof msg.content === "string") {
         content = msg.content;
