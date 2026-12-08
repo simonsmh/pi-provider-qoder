@@ -15,3 +15,9 @@ const home = mkdtempSync(join(tmpdir(), "pi-provider-qoder-test-"));
 process.env.HOME = home;
 process.env.USERPROFILE = home;
 mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+
+// Telemetry is off by default in tests: the stream suites assert exact fetch
+// counts, and a session-start + finish pair per attempt would break them.
+// telemetry.test.ts (and the one stream integration test) opt back in by
+// deleting this variable for the duration of the test.
+process.env.QODER_DISABLE_TELEMETRY = "1";

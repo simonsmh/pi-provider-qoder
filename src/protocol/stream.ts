@@ -25,6 +25,7 @@ import { rememberChatBaseUrl, rotateChatEndpoint } from "../endpoints.js";
 import { getQoderChatBaseUrl, getQoderChatURL, getQoderRegionConfig } from "../region.js";
 import { qoderEncodeBody } from "./encoding.js";
 import { QUEUE_MAX_WAIT_MS, waitForQueueSlot } from "./queue.js";
+import { type AttemptFinishReport, reportAttemptFinish, reportSessionStart } from "./telemetry.js";
 import { isDegenerateDsmlTurn, stripDsmlResidue, stripThinkingTags, ThinkingTagParser } from "./thinking.js";
 import { transformMessagesForQoder, transformTools } from "./transform.js";
 
@@ -592,6 +593,16 @@ export function streamQoder(
       const sessionID = options?.sessionId
         ? `${stablePart}-${options.sessionId}`
         : `${stablePart}-${crypto.randomUUID()}`;
+      const turnStartedAtMs = Date.now();
+      // The official CLI reports one ai.session event per invocation; the
+      // plugin reports one per pi agent session (deduped in telemetry.ts).
+      // Fire-and-forget: it never blocks or changes the turn.
+      void reportSessionStart({
+        mode: providerMode,
+        sessionID,
+        startedAtMs: turnStartedAtMs,
+        accessToken,
+      });
 
       // Qoder's catalog exposes no per-model output cap, so we use the
       // documented upstream ceiling (MAX_OUTPUT_TOKENS = 131072, see models.ts)
@@ -747,6 +758,10 @@ export function streamQoder(
       };
 
       let chatURL = getQoderChatURL(providerMode);
+      // The finish telemetry replays the business block's begin time and name.
+      const businessBlock = reqBody.business as { begin_at: number; name: string };
+      const businessBeginAt = businessBlock.begin_at;
+      const businessName = businessBlock.name;
       const attemptedChatBases = new Set<string>();
       let switchedChatEndpoint = false;
       let chatEndpointSwitches = 0;
@@ -796,6 +811,10 @@ export function streamQoder(
       // queue that never drains cannot wait forever (see the queued branch).
       let queueWaitSpentMs = 0;
 
+      // Set inside runAttempt once a chat POST has actually gone out, so the
+      // finish telemetry is reported per POST, never for a pre-flight failure.
+      let attemptPosted = false;
+
       const runAttempt = async (): Promise<void> => {
         // Reset every mutable output field BEFORE the request: a failed attempt
         // may otherwise leak metadata, usage (including Qoder credits) or a
@@ -830,6 +849,7 @@ export function streamQoder(
           body: encodedBytes as unknown as BodyInit,
           signal: options?.signal,
         });
+        attemptPosted = true;
 
         if (!response.ok) {
           const errText = await response.text();
@@ -1335,8 +1355,34 @@ export function streamQoder(
       };
 
       for (let attempt = 0; ; attempt++) {
+        const attemptStartedAt = Date.now();
+        attemptPosted = false;
+        // The official CLI reports a finish pair per chat POST, even for
+        // attempts that end aborted. Fire-and-forget: never delays the turn.
+        const finishReport = (stage: AttemptFinishReport["stage"]): void => {
+          if (!attemptPosted) return;
+          // Narrow the (always-set) token for the nested closure, as above.
+          const chatToken = accessToken;
+          if (!chatToken) return;
+          void reportAttemptFinish({
+            mode: providerMode,
+            modelKey: qoderModel,
+            requestSetID: recordID,
+            sessionID,
+            userID,
+            accessToken: chatToken,
+            name,
+            email,
+            machineID,
+            businessBeginAt,
+            businessName,
+            stage,
+            timeConsumedMs: Date.now() - attemptStartedAt,
+          });
+        };
         try {
           await runAttempt();
+          finishReport(options?.signal?.aborted ? "abort" : "complete");
           if (switchedChatEndpoint) {
             // Only persist a node that actually served a request; a node that
             // failed again during rotation is never written.
@@ -1344,6 +1390,7 @@ export function streamQoder(
           }
           return;
         } catch (e) {
+          finishReport(options?.signal?.aborted ? "abort" : "error");
           // A chat Qoder answers 401/403 "Login expired" (105) is sent again
           // once, after one renewal — magpie's `relogin`, bounded here to a
           // single retry per turn and only before any model output, so a
