@@ -170,11 +170,25 @@ export function getQoderDeviceLoginURL(
   nonce: string,
 ): string {
   const region = getQoderRegionConfig(mode);
+  // The exact parameter set and order of the official CLI's device URL
+  // (its startDeviceFlow, read from the 1.1.104 bundle; the Dec 3 login
+  // logs print the same shape):
+  //   sourceType, challenge, challenge_method, nonce, machine_id, client_id,
+  //   machine_token (only when the CLI has one).
+  // sourceType is the literal "CLI". machine_token is deliberately absent:
+  // the CLI fills it from its native machine-info bridge (a hardware
+  // fingerprint token, not the machine id), which the plugin cannot derive
+  // — and the CLI itself omits it when the bridge has no token. Faking it
+  // with the machine id would be a forged machine fingerprint.
+  // The machine_id value itself is a random UUID per store on both sides
+  // (the CLI's log: machine_id.generate source=random), so it can never
+  // equal the CLI's id — only the shape and stability match.
   const params = new URLSearchParams({
+    sourceType: "CLI",
     challenge: codeChallenge,
     challenge_method: "S256",
-    machine_id: machineID,
     nonce,
+    machine_id: machineID,
     client_id: region.clientId,
   });
   return `${region.deviceLoginUrl}?${params}`;
