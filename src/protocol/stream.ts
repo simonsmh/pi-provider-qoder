@@ -25,8 +25,8 @@ import { rememberChatBaseUrl, rotateChatEndpoint } from "../endpoints.js";
 import { getQoderChatBaseUrl, getQoderChatURL, getQoderRegionConfig } from "../region.js";
 import { qoderEncodeBody } from "./encoding.js";
 import { QUEUE_MAX_WAIT_MS, waitForQueueSlot } from "./queue.js";
-import { type AttemptFinishReport, reportAttemptFinish, reportSessionStart } from "./telemetry.js";
 import { SseLineDecoder } from "./sse.js";
+import { type AttemptFinishReport, reportAttemptFinish, reportSessionStart } from "./telemetry.js";
 import { isDegenerateDsmlTurn, stripDsmlResidue, stripThinkingTags, ThinkingTagParser } from "./thinking.js";
 import { transformMessagesForQoder, transformTools } from "./transform.js";
 import {
