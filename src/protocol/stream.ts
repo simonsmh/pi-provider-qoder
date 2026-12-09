@@ -26,6 +26,7 @@ import { getQoderChatBaseUrl, getQoderChatURL, getQoderRegionConfig } from "../r
 import { qoderEncodeBody } from "./encoding.js";
 import { QUEUE_MAX_WAIT_MS, waitForQueueSlot } from "./queue.js";
 import { type AttemptFinishReport, reportAttemptFinish, reportSessionStart } from "./telemetry.js";
+import { SseLineDecoder } from "./sse.js";
 import { isDegenerateDsmlTurn, stripDsmlResidue, stripThinkingTags, ThinkingTagParser } from "./thinking.js";
 import { transformMessagesForQoder, transformTools } from "./transform.js";
 
@@ -865,9 +866,7 @@ export function streamQoder(
 
         const reader = response.body?.getReader();
         if (!reader) throw new Error("No response body");
-        const decoder = new TextDecoder();
-        let buffer = "";
-        let bufferStart = 0;
+        const decoder = new SseLineDecoder();
 
         let contentBlockIndex = -1;
         let thinkingBlockIndex = -1;
@@ -892,26 +891,17 @@ export function streamQoder(
         // server or the OS eventually closed the socket. The full reply had
         // already been streamed by then, so the agent looked stuck with no error.
         let sawDone = false;
+        let sawFinish = false;
 
         try {
           while (!sawDone) {
-            const { done, value } = await reader.read();
-            if (done) break;
+            const { done, value } = await reader.read().catch(() => {
+              options?.signal?.throwIfAborted();
+              throw new Error("Qoder server error: connection lost while reading the response body");
+            });
 
-            // Drop consumed prefix before appending so we do not keep growing a
-            // dead head of the string across chunks.
-            if (bufferStart > 0) {
-              buffer = buffer.substring(bufferStart);
-              bufferStart = 0;
-            }
-            buffer += decoder.decode(value, { stream: true });
-
-            while (true) {
-              const lineEnd = buffer.indexOf("\n", bufferStart);
-              if (lineEnd === -1) break;
-
-              const line = buffer.substring(bufferStart, lineEnd).trim();
-              bufferStart = lineEnd + 1;
+            for (const rawLine of decoder.push(value)) {
+              const line = rawLine.trim();
 
               if (!line.startsWith("data:")) continue;
 
@@ -925,7 +915,8 @@ export function streamQoder(
               // was noise (envelope) or lost model output (payload).
               let parsePhase: "envelope" | "payload" = "envelope";
               try {
-                const envelope = JSON.parse(dataStr);
+                const envelope = JSON.parse(dataStr) ?? {};
+
                 if (envelope.statusCodeValue && envelope.statusCodeValue !== 200) {
                   const busy = parseModelBusyRejection(envelope.body);
                   if (busy?.kind === "ready") {
@@ -1013,6 +1004,11 @@ export function streamQoder(
 
                 parsePhase = "payload";
                 const inner = JSON.parse(innerStr);
+                if (inner?.error || inner?.type === "error") throw new Error("Qoder upstream error event");
+                if (!inner || typeof inner !== "object" || Array.isArray(inner)) {
+                  droppedPayloads++;
+                  continue;
+                }
                 if (inner.id) output.responseId = inner.id as string;
                 if (inner.model) output.responseModel = inner.model as string;
                 if (inner.usage) {
@@ -1045,8 +1041,16 @@ export function streamQoder(
                   output.usage.cacheRead = cacheReadTokens;
                   output.usage.cacheWrite = cacheWriteTokens;
                 }
-                if (inner.choices && inner.choices.length > 0) {
+                if (inner.choices != null && !Array.isArray(inner.choices)) {
+                  droppedPayloads++;
+                  continue;
+                }
+                if (inner.choices?.length > 0) {
                   const choice = inner.choices[0];
+                  if (!choice || typeof choice !== "object" || Array.isArray(choice)) {
+                    droppedPayloads++;
+                    continue;
+                  }
                   const delta = choice.delta;
 
                   if (delta) {
@@ -1122,10 +1126,22 @@ export function streamQoder(
                     }
 
                     // 3. Process tool calls
-                    if (delta.tool_calls && Array.isArray(delta.tool_calls)) {
+                    if (delta.tool_calls != null && !Array.isArray(delta.tool_calls)) {
+                      throw new UnusableToolCallError("Invalid tool-call list");
+                    }
+                    if (Array.isArray(delta.tool_calls)) {
                       for (const tc of delta.tool_calls) {
-                        const id = tc.id || "";
-                        const name = tc.function?.name || "";
+                        if (
+                          !tc ||
+                          typeof tc !== "object" ||
+                          Array.isArray(tc) ||
+                          (tc.index != null && (!Number.isSafeInteger(tc.index) || tc.index < 0)) ||
+                          (tc.function != null && (typeof tc.function !== "object" || Array.isArray(tc.function)))
+                        ) {
+                          throw new UnusableToolCallError("Invalid tool-call entry");
+                        }
+                        const id = tc.id ?? "";
+                        const name = tc.function?.name ?? "";
                         const argDelta = tc.function?.arguments ?? "";
                         if (typeof id !== "string" || typeof name !== "string") {
                           throw new Error("Tool-call identity conflict: invalid metadata");
@@ -1251,10 +1267,24 @@ export function streamQoder(
                     }
                   }
 
-                  if (choice.finish_reason) {
-                    // Preserve the real upstream finish_reason (e.g. "length",
-                    // "content_filter") instead of forcing "stop" later.
-                    output.stopReason = choice.finish_reason as AssistantMessage["stopReason"];
+                  const finishReason = choice.finish_reason;
+                  if (finishReason != null && finishReason !== "") {
+                    sawFinish = true;
+                    switch (finishReason) {
+                      case "stop":
+                      case "length":
+                        output.stopReason = finishReason;
+                        break;
+                      case "tool_calls":
+                      case "function_call":
+                      case "toolUse":
+                        output.stopReason = "toolUse";
+                        break;
+                      case "content_filter":
+                        throw new Error("Qoder response rejected by content filter");
+                      default:
+                        throw new Error("Qoder server error: unexpected finish reason");
+                    }
                   }
                 }
               } catch (e) {
@@ -1266,7 +1296,7 @@ export function streamQoder(
                   // payload is model output we will never see; it has to be
                   // accounted for, or the turn ends as an unexplained
                   // "invalid arguments" failure that no retry policy covers.
-                  if (parsePhase === "payload") droppedPayloads += 1;
+                  if (parsePhase === "payload" || dataStr.startsWith("{")) droppedPayloads += 1;
                   if (process.env.QODER_DEBUG) {
                     console.error("[pi-provider-qoder] skipping malformed SSE line:", dataStr.slice(0, 200));
                   }
@@ -1275,6 +1305,7 @@ export function streamQoder(
                 throw e;
               }
             }
+            if (done) break;
           }
         } finally {
           // Release on DONE, abort, and identity/argument failures alike.
@@ -1283,6 +1314,11 @@ export function streamQoder(
           } finally {
             reader.releaseLock();
           }
+        }
+
+        options?.signal?.throwIfAborted();
+        if (!sawDone && !sawFinish) {
+          throw new Error("Qoder server error: stream ended without a finish marker");
         }
 
         if (thinkingParser) {
@@ -1312,21 +1348,15 @@ export function streamQoder(
             // accumulator — reports the same failure the same way.
             parseToolArguments(state);
           }
-          // Map insertion order is the order calls first became identifiable,
-          // independent of sparse/reused upstream indexes and provisional buffers.
-          for (const [block, state] of toolCalls.statesByBlock) {
-            block.arguments = parseToolArguments(state);
-            stream.push({
-              type: "toolcall_end",
-              contentIndex: state.contentIndex,
-              toolCall: block,
-              partial: output,
-            });
-          }
-
           if (toolCalls.statesByBlock.size > 0 && output.stopReason !== "length") {
             output.stopReason = "toolUse";
           }
+        }
+        if (droppedPayloads > 0) {
+          throw new Error("Qoder server error: unparseable upstream payload");
+        }
+        if (output.stopReason === "toolUse" && !toolCalls?.statesByBlock.size) {
+          throw new Error("Qoder server error: tool-call finish without a tool call");
         }
         // A turn the gateway stripped the tool call out of has no text and no tool
         // call, so `stop` reads as a finished task: the agent loop ends the turn
@@ -1343,9 +1373,16 @@ export function streamQoder(
           return;
         }
 
-        // Otherwise keep whatever finish_reason set upstream (defaults to "stop").
-        // Never overwrite a meaningful finish_reason ("length", "content_filter",
-        // ...) with "stop".
+        if (output.content.length === 0 && output.stopReason !== "length") {
+          throw new Error("Qoder server error: empty model response");
+        }
+        if (toolCalls) {
+          // Publish the validated batch in the order calls became identifiable.
+          for (const [block, state] of toolCalls.statesByBlock) {
+            block.arguments = parseToolArguments(state);
+            stream.push({ type: "toolcall_end", contentIndex: state.contentIndex, toolCall: block, partial: output });
+          }
+        }
         stream.push({
           type: "done",
           reason: output.stopReason as Extract<AssistantMessage["stopReason"], "stop" | "length" | "toolUse">,
@@ -1518,9 +1555,14 @@ export function streamQoder(
       }
       // Cancellation outranks recovery: an aborted turn keeps `aborted`, never a
       // retry-classified server error for a turn the user cancelled.
-      output.stopReason = aborted ? "aborted" : "error";
-      output.errorMessage = e instanceof Error ? e.message : String(e);
-      stream.push({ type: "error", reason: output.stopReason, error: output });
+      const reason = aborted ? "aborted" : "error";
+      const terminal: AssistantMessage = {
+        ...output,
+        content: output.content.filter((block) => block.type !== "toolCall"),
+        stopReason: reason,
+        errorMessage: aborted ? "Aborted" : e instanceof Error ? e.message : "Qoder request failed",
+      };
+      stream.push({ type: "error", reason, error: terminal });
       try {
         stream.end();
       } catch {}

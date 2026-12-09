@@ -1068,6 +1068,138 @@ describe("streamQoder", () => {
     expect(text && "text" in text ? text.text : "").toBe("hi");
   });
 
+  it.each(["\n", "\r\n", "\r"])("flushes a fragmented EOF finish frame with %j delimiters", async (eol) => {
+    const sse = (sseEnvelope(chunk({ content: "caf\u00e9 \u{1f600}" })) + sseEnvelope(finishChunk("length"))).trimEnd();
+    const bytes = new TextEncoder().encode(sse.replaceAll("\n", eol));
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    });
+    globalThis.fetch = vi.fn(async () => new Response(body));
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.at(-1)).toMatchObject({
+      type: "done",
+      reason: "length",
+      message: { content: [{ type: "text", text: "caf\u00e9 \u{1f600}" }], usage: { totalTokens: 2 } },
+    });
+    expect(body.locked).toBe(false);
+  });
+
+  it("accepts a complete DONE payload at EOF without a trailing newline", async () => {
+    globalThis.fetch = mockFetch(`${sseEnvelope(chunk({ content: "OK" }))}data: [DONE]`);
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.at(-1)).toMatchObject({ type: "done", message: { content: [{ type: "text", text: "OK" }] } });
+  });
+
+  it("rejects invalid UTF-8 in tool arguments instead of executing replacement characters", async () => {
+    const sse =
+      sseEnvelope(
+        chunk({ tool_calls: [{ index: 0, id: "call_1", function: { name: "read", arguments: '{"path":"x"}' } }] }),
+      ) + DONE_SSE;
+    const bytes = new TextEncoder().encode(sse);
+    bytes[sse.indexOf("x")] = 0xff;
+    globalThis.fetch = vi.fn(async () => new Response(bytes));
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.some((event) => event.type === "toolcall_end" || event.type === "done")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ type: "error", error: { errorMessage: /malformed UTF-8/i } });
+  });
+
+  it.each(["", `: heartbeat\n\nevent: ping\ndata: null\n\n${DONE_SSE}`])(
+    "reports an empty or heartbeat-only response as a provider error",
+    async (sse) => {
+      globalThis.fetch = mockFetch(sse);
+      const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+      expect(events.at(-1)).toMatchObject({ type: "error", error: { errorMessage: /server error/i } });
+    },
+  );
+
+  it("skips unknown events while preserving a valid text reply", async () => {
+    globalThis.fetch = mockFetch(
+      ': heartbeat\n\nevent: ping\ndata: {"type":"ping"}\n\ndata: null\n\n' +
+        sseEnvelope(chunk({ content: "OK" })) +
+        DONE_SSE,
+    );
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.at(-1)).toMatchObject({ type: "done", message: { content: [{ type: "text", text: "OK" }] } });
+  });
+
+  it("turns content filtering into a host-compatible error without releasing tool calls", async () => {
+    globalThis.fetch = mockFetch(
+      sseEnvelope(chunk({ tool_calls: [{ index: 0, id: "call_1", function: { name: "read", arguments: "{}" } }] })) +
+        sseEnvelope(finishChunk("content_filter")) +
+        DONE_SSE,
+    );
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.some((event) => event.type === "toolcall_end" || event.type === "done")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ type: "error", error: { content: [], errorMessage: /content filter/i } });
+  });
+
+  it.each(["eof", "read error"])(
+    "rejects a tool call whose stream ends with %s before a finish marker",
+    async (end) => {
+      let sent = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent) {
+            if (end === "eof") controller.close();
+            else controller.error(new Error("simulated socket failure"));
+            return;
+          }
+          sent = true;
+          const sse = sseEnvelope(
+            chunk({ tool_calls: [{ index: 0, id: "call_1", function: { name: "read", arguments: "{}" } }] }),
+          );
+          controller.enqueue(new TextEncoder().encode(sse));
+        },
+      });
+      globalThis.fetch = vi.fn(async () => new Response(body));
+      const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+      expect(events.some((event) => event.type === "toolcall_end" || event.type === "done")).toBe(false);
+      const terminal = events.at(-1);
+      expect(terminal?.type).toBe("error");
+      if (terminal?.type !== "error") throw new Error("expected error");
+      expect(PiAi.isRetryableAssistantError(terminal.error)).toBe(true);
+      expect(terminal.error.content).toEqual([]);
+      expect(terminal.error.errorMessage).not.toContain("simulated socket failure");
+      expect(body.locked).toBe(false);
+    },
+  );
+
+  it("rejects a dropped frame even when later text and the finish marker are valid", async () => {
+    globalThis.fetch = mockFetch(
+      sseEnvelope(chunk({ content: "before" })) +
+        'data: {"statusCodeValue":200,"body":\n\n' +
+        sseEnvelope(chunk({ content: "after" })) +
+        DONE_SSE,
+    );
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.at(-1)).toMatchObject({ type: "error", error: { errorMessage: /unparseable upstream payload/i } });
+  });
+
+  it.each([null, { index: 0, id: 0 }, { index: -1 }, { index: 0, function: [] }])(
+    "rejects malformed tool-call entries %j without publishing an executable batch",
+    async (malformed) => {
+      const valid = { index: 0, id: "call_1", function: { name: "read", arguments: "{}" } };
+      globalThis.fetch = mockFetch(
+        sseEnvelope(chunk({ tool_calls: [valid] })) + sseEnvelope(chunk({ tool_calls: [malformed] })) + DONE_SSE,
+      );
+      const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+      expect(events.some((event) => event.type === "toolcall_end" || event.type === "done")).toBe(false);
+      expect(events.at(-1)).toMatchObject({ type: "error", error: { content: [], errorMessage: /tool-call/i } });
+    },
+  );
+
+  it("rejects text truncated before a finish marker", async () => {
+    globalThis.fetch = mockFetch(sseEnvelope(chunk({ content: "partial text" })));
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(events.at(-1)).toMatchObject({
+      type: "error",
+      error: { content: [{ type: "text", text: "partial text" }], errorMessage: /without a finish marker/i },
+    });
+  });
+
   it("reports aborted when the request is cancelled before streaming starts", async () => {
     const controller = new AbortController();
     globalThis.fetch = vi.fn(
