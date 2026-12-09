@@ -27,6 +27,14 @@ import { qoderEncodeBody } from "./encoding.js";
 import { QUEUE_MAX_WAIT_MS, waitForQueueSlot } from "./queue.js";
 import { isDegenerateDsmlTurn, stripDsmlResidue, stripThinkingTags, ThinkingTagParser } from "./thinking.js";
 import { transformMessagesForQoder, transformTools } from "./transform.js";
+import {
+  fetchWithSignal,
+  openResponseReader,
+  readResponseText,
+  sleepWithAbort,
+  waitWithSignal,
+  withRequestTimeout,
+} from "./transport.js";
 
 /**
  * Qoder's scheduler reports a busy model as error code 10605. The official
@@ -47,6 +55,11 @@ const MODEL_BUSY_CODE = "10605";
 const DEFAULT_MODEL_BUSY_RETRIES = 2;
 const MAX_MODEL_BUSY_RETRIES = 10;
 const MODEL_BUSY_MAX_WAIT_MS = 5_000;
+const HTTP_RETRY_BASE_MS = 500;
+const CHAT_IDLE_TIMEOUT_MS = 120_000;
+const RECOVERY_REQUEST_TIMEOUT_MS = 15_000;
+const ERROR_BODY_TIMEOUT_MS = 2_000;
+const MAX_ERROR_BODY_BYTES = 16_384;
 
 /**
  * Static client-identity headers the official CLI sends on agent-chat calls
@@ -86,12 +99,24 @@ export class QoderDailyChatLimitError extends Error {
 /** A recovery-eligible "model busy" rejection from Qoder's queue scheduler. */
 class QoderModelBusyError extends Error {
   constructor(
-    message: string,
     readonly retryAfterMs: number | undefined,
-    readonly sawModelOutput = false,
+    readonly queue?: Extract<ModelBusyQueueSnapshot, { kind: "queued" }>,
   ) {
-    super(message);
-    this.name = "QoderModelBusyError";
+    super("Qoder model is busy (10605 RESOURCE_LIMIT)");
+  }
+}
+
+class QoderHttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly detail: string,
+    readonly retryAfterMs?: number,
+  ) {
+    super(`Upstream status ${status}: ${detail}`);
+  }
+
+  get retryable(): boolean {
+    return (this.status === 429 && this.detail === "rate limit") || this.detail === "server error";
   }
 }
 
@@ -104,7 +129,11 @@ type ModelBusyQueueSnapshot =
       queueType?: string;
     };
 
-/** Parse `unknown | JSON string` layers until an object is found (bounded). */
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Parse nested Qoder JSON strings until an object is found (bounded). */
 function parseJsonObject(value: unknown, depth = 0): Record<string, unknown> | undefined {
   if (depth > 4) return undefined;
   if (typeof value === "string") {
@@ -114,9 +143,30 @@ function parseJsonObject(value: unknown, depth = 0): Record<string, unknown> | u
       return undefined;
     }
   }
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
+  return isObject(value) ? value : undefined;
+}
+
+function parseRetryAfter(value?: string | null): number | undefined {
+  const hint = value?.trim();
+  if (!hint) return undefined;
+  if (/^\d+$/.test(hint)) return Math.min(Number(hint) * 1000, Number.MAX_SAFE_INTEGER);
+  // HTTP-date also permits the two legacy formats, all of which start with a weekday.
+  if (!/^(Sun|Mon|Tue|Wed|Thu|Fri|Sat)(?:[a-z]+,|,|\s)/i.test(hint)) return undefined;
+  const date = Date.parse(hint);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
+function responseDetail(status: number, body: unknown): string {
+  const text = typeof body === "string" ? body : (JSON.stringify(body) ?? "");
+  if ((status === 401 || status === 403) && isLapsedAuthError(text)) return "Login expired (code 105)";
+  if (/session blocked/i.test(text)) return "Session blocked";
+  if (/context_length_exceeded|maximum context length|prompt (?:is )?too long|exceeds the context window/i.test(text)) {
+    return "prompt is too long";
+  }
+  if (status === 429)
+    return /insufficient_quota|quota exceeded|billing|out of budget/i.test(text) ? "quota exceeded" : "rate limit";
+  if (status >= 500) return "server error";
+  return "request rejected";
 }
 
 /**
@@ -188,31 +238,10 @@ export function parseModelBusyRejection(body: unknown): ModelBusyQueueSnapshot |
 export function formatQueuedBusyError(snapshot: Extract<ModelBusyQueueSnapshot, { kind: "queued" }>): Error {
   const waitSeconds = Math.round(snapshot.waitMs / 1000);
   const ahead = snapshot.queueCount !== undefined ? `, ${snapshot.queueCount} ahead` : "";
-  const tier = snapshot.queueType ? ` (${snapshot.queueType})` : "";
+  const tier = snapshot.queueType && /^p\d{1,2}$/.test(snapshot.queueType) ? ` (${snapshot.queueType})` : "";
   return new Error(
     `Qoder model is busy: request queued (10605 CALL_COUNT_LIMIT${tier}${ahead}, ~${waitSeconds}s wait, rate limit, retry-after-ms=${snapshot.waitMs})`,
   );
-}
-
-/** Sleep that rejects as soon as the caller aborts. */
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(new Error("Aborted"));
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error("Aborted"));
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error("Aborted"));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 interface ToolCallCandidates {
@@ -530,8 +559,8 @@ export function streamQoder(
     try {
       const providerMode = model.provider === "qoder-cn" ? "cn" : "global";
       const region = getQoderRegionConfig(providerMode);
-      let accessToken = options?.apiKey;
-      if (!accessToken) {
+      const initialToken = options?.apiKey;
+      if (!initialToken) {
         throw new Error(
           providerMode === "cn"
             ? "Qoder CN credentials not set. Run /login qoder-cn or set QODERCN_PERSONAL_ACCESS_TOKEN."
@@ -539,11 +568,20 @@ export function streamQoder(
         );
       }
 
-      // Resolve the real Qoder identity from the job token. OMP keeps login
-      // credentials in its own agent.db, not in ~/.pi/agent/auth.json, so a
-      // cache miss would otherwise send uid "qoder-user" and Qoder CN rejects
-      // it with "Login expired" (105).
-      const ident = await resolveQoderIdentity(accessToken, model.provider, providerMode);
+      let accessToken = initialToken;
+      const caller = options?.signal;
+      const requestedTimeout = options?.timeoutMs;
+      const timeoutMs =
+        typeof requestedTimeout === "number" && Number.isFinite(requestedTimeout) && requestedTimeout >= 1
+          ? Math.min(requestedTimeout, 2_147_483_647)
+          : CHAT_IDLE_TIMEOUT_MS;
+      const recoveryTimeoutMs = Math.min(timeoutMs, RECOVERY_REQUEST_TIMEOUT_MS);
+
+      // Resolve the identity required by the signed chat request.
+      const ident = await withRequestTimeout(caller, recoveryTimeoutMs, (signal, arm) => {
+        arm("Qoder identity lookup");
+        return resolveQoderIdentity(accessToken, model.provider, providerMode, signal);
+      });
       const userID = ident.userID || "qoder-user";
       const name = ident.name || region.userNameFallback;
       const email = ident.email || region.userEmailFallback;
@@ -746,7 +784,8 @@ export function streamQoder(
         },
       };
 
-      let chatURL = getQoderChatURL(providerMode);
+      let chatBase = getQoderChatBaseUrl(providerMode);
+      let chatURL = getQoderChatURL(providerMode, chatBase);
       const attemptedChatBases = new Set<string>();
       let switchedChatEndpoint = false;
       let chatEndpointSwitches = 0;
@@ -775,13 +814,23 @@ export function streamQoder(
           : MODEL_BUSY_MAX_WAIT_MS;
 
       let encodedBytes = qoderEncodeBody(Buffer.from(JSON.stringify(reqBody)));
-      let headers = buildAuthHeaders(encodedBytes, chatURL, {
-        userID,
-        authToken: accessToken,
-        name,
-        email,
-        machineID,
-      });
+      const signRequest = () =>
+        buildAuthHeaders(encodedBytes, chatURL, {
+          userID,
+          authToken: accessToken,
+          name,
+          email,
+          machineID,
+        });
+      let headers = signRequest();
+      const prepareRetry = () => {
+        // The official CLI rotates these IDs together and keeps request_set_id.
+        const nextId = crypto.randomUUID();
+        reqBody.request_id = nextId;
+        reqBody.chat_record_id = nextId;
+        encodedBytes = qoderEncodeBody(Buffer.from(JSON.stringify(reqBody)));
+        headers = signRequest();
+      };
 
       const thinkingEnabled = (options?.reasoning as unknown) !== false && (options?.reasoning as unknown) !== "off";
 
@@ -796,12 +845,13 @@ export function streamQoder(
       // queue that never drains cannot wait forever (see the queued branch).
       let queueWaitSpentMs = 0;
 
-      const runAttempt = async (): Promise<void> => {
+      let sawModelOutput = false;
+
+      const runAttempt = async (signal: AbortSignal, armTimeout: (phase?: string) => void): Promise<void> => {
         // Reset every mutable output field BEFORE the request: a failed attempt
         // may otherwise leak metadata, usage (including Qoder credits) or a
         // finish_reason into the attempt that succeeds, or into the terminal
         // error when the next attempt fails at fetch/HTTP level.
-        options?.signal?.throwIfAborted();
         output.stopReason = "stop";
         output.errorMessage = undefined;
         output.responseId = undefined;
@@ -815,40 +865,67 @@ export function streamQoder(
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
         };
 
-        const response = await fetch(chatURL, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "text/event-stream",
-            "Cache-Control": "no-cache",
-            "Accept-Encoding": "identity",
-            "X-Model-Key": qoderModel,
-            "X-Model-Source": modelSource,
-            ...QODER_CLI_CHAT_HEADERS,
-            ...headers,
+        sawModelOutput = false;
+        droppedPayloads = 0;
+        armTimeout("response headers");
+        const response = await fetchWithSignal(
+          chatURL,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "text/event-stream",
+              "Cache-Control": "no-cache",
+              "Accept-Encoding": "identity",
+              "X-Model-Key": qoderModel,
+              "X-Model-Source": modelSource,
+              ...QODER_CLI_CHAT_HEADERS,
+              ...headers,
+            },
+            body: encodedBytes as unknown as BodyInit,
           },
-          body: encodedBytes as unknown as BodyInit,
-          signal: options?.signal,
+          signal,
+        ).catch(() => {
+          signal.throwIfAborted();
+          throw new Error("Qoder network error while opening the chat response");
         });
+        armTimeout();
 
         if (!response.ok) {
-          const errText = await response.text();
-          if (isDailyChatLimitRejection(errText)) {
-            // The same 110 rejection can also arrive as a plain HTTP error
-            // instead of an SSE envelope; rotate nodes for it the same way.
-            // The response headers just arrived, so no model output has been
-            // seen yet and the retry is safe.
-            throw new QoderDailyChatLimitError(`Upstream status ${response.status}: ${errText}`, false);
+          const hint = parseRetryAfter(response.headers.get("retry-after"));
+          let errText = "";
+          if (response.status >= 400 && response.status < 500) {
+            errText = await withRequestTimeout(
+              signal,
+              Math.min(timeoutMs, ERROR_BODY_TIMEOUT_MS),
+              (bodySignal, arm) => {
+                arm("error response body");
+                return readResponseText(response.body, bodySignal, MAX_ERROR_BODY_BYTES);
+              },
+            ).catch(() => {
+              signal.throwIfAborted();
+              return "";
+            });
+          } else {
+            void response.body?.cancel().catch(() => {});
           }
-          throw new Error(`Qoder API request failed: ${response.status} ${response.statusText}. Response: ${errText}`);
+          if (isDailyChatLimitRejection(errText)) {
+            throw new QoderDailyChatLimitError(
+              `Upstream status ${response.status}: Billing daily count exceeded (code 110)`,
+            );
+          }
+          throw new QoderHttpError(response.status, responseDetail(response.status, errText), hint);
         }
 
-        const reader = response.body?.getReader();
+        const reader = response.body
+          ? openResponseReader(response.body, signal, () => armTimeout("response body"))
+          : undefined;
         if (!reader) throw new Error("No response body");
         const decoder = new TextDecoder();
         let buffer = "";
         let bufferStart = 0;
 
+        let errorEvent = false;
         let contentBlockIndex = -1;
         let thinkingBlockIndex = -1;
         // Tail of the reasoning channel before DSML residue is stripped. Only the
@@ -858,13 +935,6 @@ export function streamQoder(
         let toolCalls: ToolCallAggregation | undefined;
 
         const thinkingParser = thinkingEnabled ? new ThinkingTagParser(output, stream) : null;
-
-        let sawModelOutput = false;
-        // A `data:` payload the gateway or a proxy cut in half is dropped below.
-        // Counted per attempt (declared outside): a dropped payload silently
-        // shortens tool-call arguments, and the turn must not die as an
-        // unrelated argument error.
-        droppedPayloads = 0;
 
         // `data: [DONE]` is the end of the response. Break the read loop too, not
         // just the line loop: Qoder's gateway keeps the HTTP body open after the
@@ -893,10 +963,14 @@ export function streamQoder(
               const line = buffer.substring(bufferStart, lineEnd).trim();
               bufferStart = lineEnd + 1;
 
-              if (!line.startsWith("data:")) continue;
+              if (!line.startsWith("data:")) {
+                if (line === "") errorEvent = false;
+                else if (line.startsWith("event:")) errorEvent = line.slice(6).trim() === "error";
+                continue;
+              }
 
               const dataStr = line.substring(5).trim();
-              if (dataStr === "[DONE]") {
+              if (!errorEvent && dataStr === "[DONE]") {
                 sawDone = true;
                 break;
               }
@@ -905,80 +979,41 @@ export function streamQoder(
               // was noise (envelope) or lost model output (payload).
               let parsePhase: "envelope" | "payload" = "envelope";
               try {
-                const envelope = JSON.parse(dataStr);
+                const envelope = JSON.parse(dataStr) ?? {};
+
                 if (envelope.statusCodeValue && envelope.statusCodeValue !== 200) {
-                  const busy = parseModelBusyRejection(envelope.body);
-                  if (busy?.kind === "ready") {
-                    throw new QoderModelBusyError(
-                      `Upstream status ${envelope.statusCodeValue}: ${envelope.body}`,
-                      busy.retryAfterMs,
-                      sawModelOutput,
-                    );
+                  const statusValue = envelope.statusCodeValue;
+                  const status =
+                    typeof statusValue === "string" && /^\d{3}$/.test(statusValue) ? Number(statusValue) : statusValue;
+                  if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599) {
+                    throw new Error("Qoder upstream error event: invalid status");
                   }
-                  if (busy?.kind === "queued") {
-                    // A queued rejection that arrives after partial output
-                    // must not be host-retried: re-running the turn would
-                    // duplicate the content already emitted.
-                    if (sawModelOutput) {
-                      throw new Error("Qoder model rejected the request after partial output (10605 RESOURCE_LIMIT)");
+                  if (status >= 300 || status < 200) {
+                    const busy = parseModelBusyRejection(envelope.body);
+                    if (busy) {
+                      throw new QoderModelBusyError(
+                        busy.kind === "ready" ? busy.retryAfterMs : 0,
+                        busy.kind === "queued" ? busy : undefined,
+                      );
                     }
-                    // Mirror the official CLI: a queued request waits on the
-                    // scheduler instead of failing the turn. Poll queue/status
-                    // until the slot frees, then fall through to the recovery
-                    // re-send below (new request_id, same request_set_id).
-                    // The wait budget is shared across attempts, so a queue
-                    // that never drains still ends as the terminal queued
-                    // error the host can reschedule.
-                    const remainingQueueMs = QUEUE_MAX_WAIT_MS - queueWaitSpentMs;
-                    if (remainingQueueMs > 0) {
-                      // Narrow the (always-set) token for the nested closure:
-                      // TS cannot carry the outer guard into runAttempt.
-                      const chatToken = accessToken;
-                      if (!chatToken) throw new Error("Qoder credentials not set.");
-                      const { ready, waitedMs } = await waitForQueueSlot({
-                        baseUrl: getQoderChatBaseUrl(providerMode),
-                        recordID,
-                        modelKey: qoderModel,
-                        queueType: busy.queueType,
-                        buildHeaders: (url) => ({
-                          "Content-Type": "application/json",
-                          ...QODER_CLI_CHAT_HEADERS,
-                          ...buildAuthHeaders(null, url, {
-                            userID,
-                            authToken: chatToken,
-                            name,
-                            email,
-                            machineID,
-                          }),
-                          "X-Model-Key": qoderModel,
-                          // The chat POST does not carry these; the queue
-                          // poll does (observed on the CLI's status GET).
-                          "X-Request-ID": crypto.randomUUID(),
-                          "X-Session-ID": sessionID,
-                        }),
-                        signal: options?.signal,
-                        maxWaitMs: remainingQueueMs,
-                      });
-                      queueWaitSpentMs += waitedMs;
-                      if (ready) {
-                        throw new QoderModelBusyError(
-                          "Qoder model queue slot ready (10605 RESOURCE_LIMIT)",
-                          0,
-                          sawModelOutput,
-                        );
-                      }
+                    if (isDailyChatLimitRejection(envelope.body)) {
+                      throw new QoderDailyChatLimitError(
+                        `Upstream status ${status}: Billing daily count exceeded (code 110)`,
+                        sawModelOutput,
+                      );
                     }
-                    throw formatQueuedBusyError(busy);
-                  }
-                  if (isDailyChatLimitRejection(envelope.body)) {
-                    // Another chat node may still serve this account; the
-                    // wrapper below switches and retries once per node.
-                    throw new QoderDailyChatLimitError(
-                      `Upstream status ${envelope.statusCodeValue}: ${envelope.body}`,
-                      sawModelOutput,
+                    const entries = isObject(envelope.headers) ? Object.entries(envelope.headers) : [];
+                    const field = entries.find(([key]) => key.toLowerCase() === "retry-after")?.[1];
+                    const value = Array.isArray(field) ? field[0] : field;
+                    const hint = parseRetryAfter(
+                      typeof value === "string" ? value : response.headers?.get("retry-after"),
                     );
+                    throw new QoderHttpError(status, responseDetail(status, envelope.body), hint);
                   }
-                  throw new Error(`Upstream status ${envelope.statusCodeValue}: ${envelope.body}`);
+                }
+
+                if (errorEvent || envelope.error || envelope.type === "error") {
+                  throw new Error("Qoder upstream error event");
                 }
 
                 const innerStr = envelope.body;
@@ -993,6 +1028,11 @@ export function streamQoder(
 
                 parsePhase = "payload";
                 const inner = JSON.parse(innerStr);
+                if (inner?.error || inner?.type === "error") throw new Error("Qoder upstream error event");
+                if (!inner || typeof inner !== "object" || Array.isArray(inner)) {
+                  droppedPayloads++;
+                  continue;
+                }
                 if (inner.id) output.responseId = inner.id as string;
                 if (inner.model) output.responseModel = inner.model as string;
                 if (inner.usage) {
@@ -1242,13 +1282,14 @@ export function streamQoder(
                 // But a genuine upstream error (thrown below) must propagate to the
                 // outer catch and surface as stopReason="error", not be swallowed.
                 if (e instanceof SyntaxError) {
+                  if (errorEvent) throw new Error("Qoder upstream error event");
                   // An unparseable envelope is keepalive noise. An unparseable
                   // payload is model output we will never see; it has to be
                   // accounted for, or the turn ends as an unexplained
                   // "invalid arguments" failure that no retry policy covers.
                   if (parsePhase === "payload") droppedPayloads += 1;
                   if (process.env.QODER_DEBUG) {
-                    console.error("[pi-provider-qoder] skipping malformed SSE line:", dataStr.slice(0, 200));
+                    console.error("[pi-provider-qoder] skipping malformed SSE line");
                   }
                   continue;
                 }
@@ -1257,12 +1298,9 @@ export function streamQoder(
             }
           }
         } finally {
-          // Release on DONE, abort, and identity/argument failures alike.
-          try {
-            await reader.cancel().catch(() => {});
-          } finally {
-            reader.releaseLock();
-          }
+          reader.close();
+          armTimeout();
+          signal.throwIfAborted();
         }
 
         if (thinkingParser) {
@@ -1336,126 +1374,119 @@ export function streamQoder(
 
       for (let attempt = 0; ; attempt++) {
         try {
-          await runAttempt();
-          if (switchedChatEndpoint) {
-            // Only persist a node that actually served a request; a node that
-            // failed again during rotation is never written.
-            rememberChatBaseUrl(providerMode, getQoderChatBaseUrl(providerMode));
-          }
+          await withRequestTimeout(caller, timeoutMs, runAttempt);
+          if (switchedChatEndpoint) rememberChatBaseUrl(providerMode, chatBase);
           return;
         } catch (e) {
-          // A chat Qoder answers 401/403 "Login expired" (105) is sent again
-          // once, after one renewal — magpie's `relogin`, bounded here to a
-          // single retry per turn and only before any model output, so a
-          // retry never duplicates streamed text. The renewal runs on the
-          // stored session (auth.json); under OMP the host owns the
-          // credentials in agent.db instead, so there is nothing to renew
-          // from here and the original error stands.
-          if (!relogged && output.content.length === 0 && isLapsedAuthError(e)) {
+          caller?.throwIfAborted();
+          if (!relogged && !sawModelOutput && e instanceof QoderHttpError && isLapsedAuthError(e)) {
             const stored = getCachedCredentials("", model.provider);
             if (stored?.access) {
               try {
-                const renewed = await refreshSession(stored, providerMode);
+                const renewed = await withRequestTimeout(caller, recoveryTimeoutMs, (signal, arm) => {
+                  arm("credential renewal");
+                  return waitWithSignal(refreshSession(stored, providerMode), signal);
+                });
+                caller?.throwIfAborted();
                 if (renewed.access && renewed.access !== accessToken) {
                   accessToken = renewed.access;
                   saveCredentialsToAuthFile(model.provider, renewed);
                   relogged = true;
-                  const nextId = crypto.randomUUID();
-                  reqBody.request_id = nextId;
-                  reqBody.chat_record_id = nextId;
-                  encodedBytes = qoderEncodeBody(Buffer.from(JSON.stringify(reqBody)));
-                  headers = buildAuthHeaders(encodedBytes, chatURL, {
-                    userID,
-                    authToken: accessToken,
-                    name,
-                    email,
-                    machineID,
-                  });
+                  prepareRetry();
                   continue;
                 }
               } catch {
-                // Renewal failed: fall through to the original error.
+                caller?.throwIfAborted();
               }
             }
           }
           if (e instanceof QoderDailyChatLimitError) {
             if (!e.sawModelOutput && chatEndpointSwitches < MAX_CHAT_ENDPOINT_SWITCHES) {
-              const nextBase = await rotateChatEndpoint(
-                providerMode,
-                { userID, authToken: accessToken, name, email, machineID },
-                attemptedChatBases,
-              );
+              const nextBase = await withRequestTimeout(caller, recoveryTimeoutMs, (signal, arm) => {
+                arm("chat endpoint discovery");
+                return rotateChatEndpoint(
+                  providerMode,
+                  { userID, authToken: accessToken, name, email, machineID },
+                  attemptedChatBases,
+                  signal,
+                );
+              }).catch(() => {
+                caller?.throwIfAborted();
+                return undefined;
+              });
               if (nextBase) {
                 chatEndpointSwitches++;
                 switchedChatEndpoint = true;
-                chatURL = getQoderChatURL(providerMode);
-                headers = buildAuthHeaders(encodedBytes, chatURL, {
-                  userID,
-                  authToken: accessToken,
-                  name,
-                  email,
-                  machineID,
-                });
+                chatBase = nextBase;
+                chatURL = getQoderChatURL(providerMode, chatBase);
+                headers = signRequest();
                 continue;
               }
             }
             throw e;
           }
+          if (e instanceof QoderHttpError && e.retryable) {
+            const hint = e.retryAfterMs;
+            if (sawModelOutput || attempt >= modelBusyRetries || (hint !== undefined && hint > modelBusyMaxWaitMs)) {
+              const delay = hint === undefined ? "" : `, retry-after-ms=${hint}`;
+              const partial = sawModelOutput ? ", after partial output" : "";
+              throw new Error(`${e.message} (attempts=${attempt + 1}${delay}${partial})`);
+            }
+            await sleepWithAbort(hint ?? Math.min(HTTP_RETRY_BASE_MS * 2 ** attempt, modelBusyMaxWaitMs), caller);
+            caller?.throwIfAborted();
+            prepareRetry();
+            continue;
+          }
           if (!(e instanceof QoderModelBusyError)) throw e;
-          if (e.sawModelOutput || output.content.length > 0) {
-            // Keep this wording out of pi-ai's retryable pattern: retrying a
-            // turn that already emitted content would duplicate it.
+          if (sawModelOutput) {
             throw new Error("Qoder model rejected the request after partial output (10605 RESOURCE_LIMIT)");
+          }
+          if (e.queue) {
+            // Release the rejected chat body before waiting on the scheduler.
+            const busy = e.queue;
+            const remainingQueueMs = QUEUE_MAX_WAIT_MS - queueWaitSpentMs;
+            if (remainingQueueMs <= 0) throw formatQueuedBusyError(busy);
+            const { ready, waitedMs } = await waitForQueueSlot({
+              baseUrl: chatBase,
+              recordID,
+              modelKey: qoderModel,
+              queueType: busy.queueType,
+              buildHeaders: (url) => ({
+                "Content-Type": "application/json",
+                ...QODER_CLI_CHAT_HEADERS,
+                ...buildAuthHeaders(null, url, { userID, authToken: accessToken, name, email, machineID }),
+                "X-Model-Key": qoderModel,
+                "X-Request-ID": crypto.randomUUID(),
+                "X-Session-ID": sessionID,
+              }),
+              signal: caller,
+              maxWaitMs: remainingQueueMs,
+            });
+            queueWaitSpentMs += waitedMs;
+            if (!ready) throw formatQueuedBusyError(busy);
           }
           const requestedWaitMs = e.retryAfterMs ?? 0;
           if (attempt >= modelBusyRetries) {
-            throw new QoderModelBusyError(
+            throw new Error(
               `Qoder server error: model is busy (10605 RESOURCE_LIMIT, retryAfterSeconds=${Math.round(requestedWaitMs / 1000)}, attempts=${attempt + 1})`,
-              requestedWaitMs,
             );
           }
           if (requestedWaitMs > modelBusyMaxWaitMs) {
-            throw new QoderModelBusyError(
+            throw new Error(
               `Qoder server error: model is busy (10605 RESOURCE_LIMIT, requested delay ${requestedWaitMs}ms exceeds local cap ${modelBusyMaxWaitMs}ms)`,
-              requestedWaitMs,
             );
           }
-          await sleepWithAbort(requestedWaitMs, options?.signal);
-          // Covers an abort that lands between the wait and the next attempt.
-          options?.signal?.throwIfAborted();
-          // qodercli resets request_id and chat_record_id to ONE new value per
-          // recovery attempt and keeps request_set_id, so the server can
-          // correlate the retry with the same request set.
-          const nextId = crypto.randomUUID();
-          reqBody.request_id = nextId;
-          reqBody.chat_record_id = nextId;
-          encodedBytes = qoderEncodeBody(Buffer.from(JSON.stringify(reqBody)));
-          headers = buildAuthHeaders(encodedBytes, chatURL, {
-            userID,
-            authToken: accessToken,
-            name,
-            email,
-            machineID,
-          });
+          await sleepWithAbort(requestedWaitMs, caller);
+          caller?.throwIfAborted();
+          prepareRetry();
         }
       }
     } catch (e: unknown) {
       const aborted = options?.signal?.aborted === true;
       if (!aborted && droppedPayloads > 0 && e instanceof UnusableToolCallError) {
-        // Nothing executable has been published either way, so a lost payload is
-        // a transport failure whether or not the turn already streamed text. A
-        // host that replays a classified error drops the failed assistant turn
-        // from the context it re-sends (omp 18.x removes it as `auto-retry`), so
-        // streamed text neither vetoes the retry nor survives into it.
-        //
-        // The terminal message must not be `output` itself: toolcall_start/delta
-        // events already queued carry `partial: output`, and removing their
-        // blocks from it would leave event.partial.content[contentIndex]
-        // undefined. Publish a tool-call-free copy and leave `output` alone.
+        // Keep content indexes in earlier partial events intact.
         if (process.env.QODER_DEBUG) {
-          console.error(
-            `[pi-provider-qoder] lost tool-call argument stream: ${e.message}, droppedPayloads=${droppedPayloads}`,
-          );
+          console.error("[pi-provider-qoder] lost tool-call argument stream", droppedPayloads);
         }
         const terminal: AssistantMessage = {
           ...output,
@@ -1471,9 +1502,14 @@ export function streamQoder(
       }
       // Cancellation outranks recovery: an aborted turn keeps `aborted`, never a
       // retry-classified server error for a turn the user cancelled.
-      output.stopReason = aborted ? "aborted" : "error";
-      output.errorMessage = e instanceof Error ? e.message : String(e);
-      stream.push({ type: "error", reason: output.stopReason, error: output });
+      const reason = aborted ? "aborted" : "error";
+      const terminal: AssistantMessage = {
+        ...output,
+        content: output.content.filter((block) => block.type !== "toolCall"),
+        stopReason: reason,
+        errorMessage: aborted ? "Aborted" : e instanceof Error ? e.message : "Qoder request failed",
+      };
+      stream.push({ type: "error", reason, error: terminal });
       try {
         stream.end();
       } catch {}

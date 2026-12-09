@@ -1,5 +1,6 @@
 import type { OAuthCredentials } from "@earendil-works/pi-ai";
 import { getMachineId } from "../cosy.js";
+import { fetchWithSignal, readResponseText, withRequestTimeout } from "../protocol/transport.js";
 import {
   getQoderDeviceRefreshURL,
   getQoderJobRefreshURL,
@@ -67,6 +68,7 @@ export class SignInGone extends Error {
 }
 
 const UA = "pi-provider-qoder";
+const RENEWAL_TIMEOUT_MS = 30_000;
 
 /** `true` when a chat failure means the token lapsed (code 105), not a bad request. */
 export function isLapsedAuthError(error: unknown): boolean {
@@ -123,18 +125,24 @@ async function postTokenPair(
   url: string,
   body: Record<string, unknown>,
   bearer?: string,
+  signal?: AbortSignal,
 ): Promise<{ status: number; json: Record<string, unknown> }> {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      "User-Agent": UA,
-      ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+  const response = await fetchWithSignal(
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "User-Agent": UA,
+        ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-  });
-  const text = await response.text().catch(() => "");
+    signal,
+  );
+  const text = await (signal ? readResponseText(response.body, signal, 16_384) : response.text()).catch(() => "");
+  signal?.throwIfAborted();
   let json: Record<string, unknown> = {};
   try {
     json = JSON.parse(text) as Record<string, unknown>;
@@ -143,13 +151,20 @@ async function postTokenPair(
 }
 
 /** Trade a job refresh token for a new pair; 401/403 means the sign-in is gone. */
-export async function refreshJobTokenPair(session: QoderSession, mode: QoderMode): Promise<TokenPair> {
+export async function refreshJobTokenPair(
+  session: QoderSession,
+  mode: QoderMode,
+  signal?: AbortSignal,
+): Promise<TokenPair> {
   if (!session.refresh?.trim()) {
     throw new SignInGone("Qoder sign-in lapsed; sign in again (no refresh token)");
   }
-  const { status, json } = await postTokenPair(getQoderJobRefreshURL(mode), {
-    refresh_token: session.refresh,
-  });
+  const { status, json } = await postTokenPair(
+    getQoderJobRefreshURL(mode),
+    { refresh_token: session.refresh },
+    undefined,
+    signal,
+  );
   if (status === 401 || status === 403) {
     throw new SignInGone(`Qoder sign-in has expired — sign in again (job token refresh: status ${status})`);
   }
@@ -169,15 +184,19 @@ export async function refreshDeviceTokenPair(
   session: QoderSession,
   mode: QoderMode,
   forChat: boolean,
+  signal?: AbortSignal,
 ): Promise<TokenPair> {
   const refresh = session.deviceRefresh || (session.deviceChat ? session.refresh : "");
   if (!refresh?.trim()) {
     if (forChat) throw new SignInGone("Qoder sign-in lapsed; sign in again (no device refresh token)");
     throw new Error("Qoder device token refresh: missing refresh token; sign in again");
   }
-  const { status, json } = await postTokenPair(getQoderDeviceRefreshURL(mode), {
-    refresh_token: refresh,
-  });
+  const { status, json } = await postTokenPair(
+    getQoderDeviceRefreshURL(mode),
+    { refresh_token: refresh },
+    undefined,
+    signal,
+  );
   if (status === 401 || status === 403) {
     // A device token that is also the chat token lapses the account; one
     // that only serves the account pages (usage) does not — chat still works.
@@ -206,9 +225,18 @@ export async function refreshDeviceTokenPair(
  * Returns null when Qoder refuses the trade (4xx): on a `deviceChat` site
  * that refusal is the CLI's own behaviour, not an error.
  */
-export async function tradeDeviceTokenForJobToken(deviceToken: string, mode: QoderMode): Promise<TokenPair | null> {
+export async function tradeDeviceTokenForJobToken(
+  deviceToken: string,
+  mode: QoderMode,
+  signal?: AbortSignal,
+): Promise<TokenPair | null> {
   const region = getQoderRegionConfig(mode);
-  const { status, json } = await postTokenPair(getQoderJobTokenURL(mode), { clientId: region.clientId }, deviceToken);
+  const { status, json } = await postTokenPair(
+    getQoderJobTokenURL(mode),
+    { clientId: region.clientId },
+    deviceToken,
+    signal,
+  );
   if (status === 200) {
     const token = String(json.token ?? "").trim();
     if (!token) throw new Error("Qoder job token trade returned an empty token");
@@ -255,7 +283,11 @@ function followSpent(session: QoderSession): QoderSession | null {
   return spent.session;
 }
 
-async function refreshSessionInner(credentials: OAuthCredentials, mode: QoderMode): Promise<QoderSession> {
+async function refreshSessionInner(
+  credentials: OAuthCredentials,
+  mode: QoderMode,
+  signal: AbortSignal,
+): Promise<QoderSession> {
   const session = normalizeSession(credentials);
   const spent = followSpent(session);
   if (spent) return spent;
@@ -267,7 +299,7 @@ async function refreshSessionInner(credentials: OAuthCredentials, mode: QoderMod
   // network) falls through to the device refresh below.
   if (session.legacyDevice && session.deviceToken) {
     try {
-      const job = await tradeDeviceTokenForJobToken(session.deviceToken, mode);
+      const job = await tradeDeviceTokenForJobToken(session.deviceToken, mode, signal);
       if (job?.token) {
         return recordSpent(spentRefresh, {
           ...session,
@@ -279,6 +311,7 @@ async function refreshSessionInner(credentials: OAuthCredentials, mode: QoderMod
         });
       }
     } catch {
+      signal.throwIfAborted();
       // Fall through to the device refresh.
     }
   }
@@ -286,7 +319,7 @@ async function refreshSessionInner(credentials: OAuthCredentials, mode: QoderMod
   // The device token is the chat token: renew it as a device token, and the
   // new pair is both the chat pair and the device pair.
   if (session.deviceChat) {
-    const device = await refreshDeviceTokenPair(session, mode, true);
+    const device = await refreshDeviceTokenPair(session, mode, true, signal);
     return recordSpent(spentRefresh, {
       ...session,
       access: device.token,
@@ -300,7 +333,7 @@ async function refreshSessionInner(credentials: OAuthCredentials, mode: QoderMod
   // The normal path: renew the job token. A refused job refresh is not
   // retried on the same token — try the other renewal sources instead.
   try {
-    const job = await refreshJobTokenPair(session, mode);
+    const job = await refreshJobTokenPair(session, mode, signal);
     return recordSpent(spentRefresh, {
       ...session,
       access: job.token,
@@ -312,7 +345,7 @@ async function refreshSessionInner(credentials: OAuthCredentials, mode: QoderMod
     // The device token may still be good: trade it for a fresh job token.
     if (session.deviceToken) {
       try {
-        const job = await tradeDeviceTokenForJobToken(session.deviceToken, mode);
+        const job = await tradeDeviceTokenForJobToken(session.deviceToken, mode, signal);
         if (job?.token) {
           return recordSpent(spentRefresh, {
             ...session,
@@ -322,13 +355,14 @@ async function refreshSessionInner(credentials: OAuthCredentials, mode: QoderMod
           });
         }
       } catch {
+        signal.throwIfAborted();
         // Fall through to the PAT re-exchange below.
       }
     }
     // A PAT account's job refresh lapses after ~2 days while the PAT lasts
     // up to a year: exchange the PAT again instead of asking to sign in.
     if (session.patAuth && session.pat) {
-      const renewed = (await credentialsFromPat(session.pat, mode)) as QoderSession;
+      const renewed = (await credentialsFromPat(session.pat, mode, signal)) as QoderSession;
       return recordSpent(spentRefresh, {
         ...renewed,
         deviceToken: session.deviceToken,
@@ -349,7 +383,11 @@ export function refreshSession(credentials: OAuthCredentials, mode: QoderMode): 
   const providerID = getQoderRegionConfig(mode).providerID;
   const inFlight = refreshLocks.get(providerID);
   if (inFlight) return inFlight;
-  const run = refreshSessionInner(credentials, mode).finally(() => {
+  // One turn can stop waiting without cancelling the renewal shared by other turns.
+  const run = withRequestTimeout(undefined, RENEWAL_TIMEOUT_MS, (signal, arm) => {
+    arm("credential renewal");
+    return refreshSessionInner(credentials, mode, signal);
+  }).finally(() => {
     if (refreshLocks.get(providerID) === run) refreshLocks.delete(providerID);
   });
   refreshLocks.set(providerID, run);

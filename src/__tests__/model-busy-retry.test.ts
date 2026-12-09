@@ -554,7 +554,7 @@ describe("streamQoder model-busy recovery", () => {
         }),
       ) + busySse({ retryAfterSeconds: 0 });
     globalThis.fetch = mockFetchSequence([failedAttempt, { body: "boom", status: 503 }]);
-    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake", maxRetries: 1 }));
     const message = errorOf(events);
     const usage = message.usage as unknown as Record<string, unknown>;
 
@@ -667,6 +667,185 @@ describe("streamQoder model-busy recovery", () => {
 
     expect(calls).toBe(2);
     expect(cancelObservedBeforeSecondFetch).toBe(true);
+  });
+});
+
+describe("streamQoder HTTP retry and timeout", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.useRealTimers();
+  });
+
+  it.each([
+    [429, "2"],
+    [503, "Mon, 01 Jan 2024 00:00:02 GMT"],
+  ])("honors HTTP %i Retry-After %s and closes the rejected body", async (status, hint) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2024-01-01T00:00:00Z"));
+    const rejected = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"message":"back off"}'));
+        controller.close();
+      },
+    });
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(rejected, { status, headers: { "Retry-After": hint } }))
+      .mockImplementationOnce(async () => {
+        expect(rejected.locked).toBe(false);
+        return new Response(SUCCESS_SSE);
+      });
+    globalThis.fetch = fetchMock;
+    const pending = consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(doneOf(await pending).stopReason).toBe("stop");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("backs off exponentially on 5xx and signs each regenerated request", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const rejected = new ReadableStream<Uint8Array>({ cancel });
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(rejected, { status: 503, headers: { "Retry-After": "1.5" } }))
+      .mockResolvedValueOnce(new Response("upstream failure", { status: 502 }))
+      .mockResolvedValueOnce(new Response(SUCCESS_SSE));
+    globalThis.fetch = fetchMock;
+    const pending = consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    await vi.advanceTimersByTimeAsync(499);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(cancel).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(doneOf(await pending).stopReason).toBe("stop");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const bodies = fetchMock.mock.calls.map(([, init]) => decodeRequestBody(init));
+    expect(new Set(bodies.map((body) => body.request_set_id)).size).toBe(1);
+    expect(new Set(bodies.map((body) => body.request_id)).size).toBe(3);
+    expect(new Set(fetchMock.mock.calls.map(([, init]) => new Headers(init?.headers).get("Cosy-Bodyhash"))).size).toBe(
+      3,
+    );
+  });
+
+  it.each([
+    [0, 60_000, "1", 1_000],
+    [2, 500, "2", 2_000],
+    [2, 0, "10", 10_000],
+  ])("stops at the local retry budget or delay cap", async (maxRetries, maxRetryDelayMs, hint, expectedMs) => {
+    globalThis.fetch = vi.fn(
+      async () => new Response("gateway details", { status: 503, headers: { "Retry-After": hint } }),
+    );
+    const events = await consume(
+      streamQoder(makeModel(), makeContext(), { apiKey: "fake", maxRetries, maxRetryDelayMs }),
+    );
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(errorOf(events).errorMessage).toContain(`retry-after-ms=${expectedMs}`);
+    expect(isRetryableAssistantError(errorOf(events))).toBe(true);
+  });
+
+  it("does not retry a permanent quota denial returned as HTTP 429", async () => {
+    globalThis.fetch = vi.fn(async () => new Response('{"error":{"code":"insufficient_quota"}}', { status: 429 }));
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(errorOf(events).errorMessage).toMatch(/quota exceeded/i);
+    expect(isRetryableAssistantError(errorOf(events))).toBe(false);
+  });
+
+  it("preserves the HTTP retry hint when the error body stalls", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({ cancel });
+    globalThis.fetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(body, { status: 429, headers: { "Retry-After": "1" } }))
+      .mockResolvedValueOnce(new Response(SUCCESS_SSE));
+    const pending = consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake", timeoutMs: 50 }));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(body.locked).toBe(false);
+    expect(cancel).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(doneOf(await pending).stopReason).toBe("stop");
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a transient SSE error with the envelope retry hint", async () => {
+    vi.useFakeTimers();
+    const failed =
+      'event: error\ndata: {"statusCodeValue":"503","headers":{"Retry-After":["1"]},"body":"try again"}\n\n';
+    globalThis.fetch = mockFetchSequence([failed, SUCCESS_SSE]);
+    const pending = consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    await vi.advanceTimersByTimeAsync(999);
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(doneOf(await pending).stopReason).toBe("stop");
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not resend when the caller aborts during HTTP backoff", async () => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    globalThis.fetch = vi.fn(async () => new Response("", { status: 503, headers: { "Retry-After": "2" } }));
+    const pending = consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake", signal: caller.signal }));
+    await vi.advanceTimersByTimeAsync(10);
+    caller.abort();
+    expect(errorOf(await pending).stopReason).toBe("aborted");
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("reports a header timeout separately from caller cancellation", async () => {
+    vi.useFakeTimers();
+    globalThis.fetch = vi.fn<typeof fetch>(
+      (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("synthetic-private-fetch-error")), {
+            once: true,
+          });
+        }),
+    );
+    const pending = consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake", timeoutMs: 50 }));
+    await vi.advanceTimersByTimeAsync(50);
+    const error = errorOf(await pending);
+    expect(error.stopReason).toBe("error");
+    expect(error.errorMessage).toMatch(/timed out.*response headers/i);
+    expect(error.errorMessage).not.toContain("synthetic-private-fetch-error");
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("releases the body of a response that arrives after the header timeout", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({ cancel });
+    let resolveResponse!: (response: Response) => void;
+    globalThis.fetch = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveResponse = resolve;
+        }),
+    );
+    const pending = consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake", timeoutMs: 50 }));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(errorOf(await pending).errorMessage).toMatch(/timed out.*response headers/i);
+    resolveResponse(new Response(body));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not locally replay a transient SSE rejection after buffered or visible output", async () => {
+    const failed = envelope(JSON.stringify(chunk({ content: "<thi" }))) + envelope("upstream failure", 503);
+    globalThis.fetch = mockFetchSequence([failed, SUCCESS_SSE]);
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(errorOf(events).errorMessage).toMatch(/503/);
   });
 });
 

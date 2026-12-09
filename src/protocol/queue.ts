@@ -20,6 +20,8 @@
  * caller turns that into the terminal queued error. Only an abort throws.
  */
 
+import { fetchWithSignal, readResponseText, sleepWithAbort, withRequestTimeout } from "./transport.js";
+
 /** How often the official client re-asks the queue (observed: ~30s). */
 export const QUEUE_POLL_INTERVAL_MS = 30_000;
 
@@ -28,6 +30,7 @@ export const QUEUE_MAX_WAIT_MS = 600_000;
 
 /** Consecutive failed status polls before giving up on the endpoint. */
 const MAX_CONSECUTIVE_POLL_FAILURES = 3;
+const POLL_TIMEOUT_MS = 10_000;
 
 export interface QueueStatusSnapshot {
   isQueued: boolean;
@@ -61,27 +64,6 @@ export function buildQueueStatusURL(baseUrl: string, recordID: string, modelKey:
   return `${baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`}algo/api/v2/service/ask/queue/status?${params}`;
 }
 
-/** Sleep that rejects as soon as the caller aborts (mirrors stream.ts). */
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(new Error("Aborted"));
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error("Aborted"));
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error("Aborted"));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 export interface WaitForQueueSlotOptions {
   /** Chat node base URL, e.g. `https://api1.qoder.sh/` (same node as the POST). */
   baseUrl: string;
@@ -93,7 +75,7 @@ export interface WaitForQueueSlotOptions {
   /** Fresh signed headers per poll (Cosy signatures are time-bound). */
   buildHeaders: (url: string) => Record<string, string>;
   signal?: AbortSignal;
-  /** Total wait budget; the loop counts slept time, never wall-clock time. */
+  /** Total wait budget, including status requests. */
   maxWaitMs?: number;
   /** Re-ask interval; the status `retryAfterSeconds` can only shorten it. */
   pollIntervalMs?: number;
@@ -113,37 +95,45 @@ export async function waitForQueueSlot(options: WaitForQueueSlotOptions): Promis
 }> {
   const maxWaitMs = options.maxWaitMs ?? QUEUE_MAX_WAIT_MS;
   const baseIntervalMs = options.pollIntervalMs ?? QUEUE_POLL_INTERVAL_MS;
-  let waitedMs = 0;
+  const startedAt = Date.now();
+  const elapsed = () => Date.now() - startedAt;
   let failures = 0;
   let intervalMs = baseIntervalMs;
 
   for (;;) {
     options.signal?.throwIfAborted();
     // Never spend a poll after the budget is gone.
-    if (waitedMs >= maxWaitMs) return { ready: false, waitedMs };
+    const remainingMs = maxWaitMs - elapsed();
+    if (remainingMs <= 0) return { ready: false, waitedMs: elapsed() };
     const url = buildQueueStatusURL(options.baseUrl, options.recordID, options.modelKey, options.queueType);
     let status: QueueStatusSnapshot | undefined;
     try {
-      const response = await fetch(url, {
-        method: "GET",
-        headers: { Accept: "application/json", ...options.buildHeaders(url) },
-        signal: options.signal,
+      status = await withRequestTimeout(options.signal, Math.min(remainingMs, POLL_TIMEOUT_MS), async (signal, arm) => {
+        arm("queue status");
+        const response = await fetchWithSignal(
+          url,
+          { method: "GET", headers: { Accept: "application/json", ...options.buildHeaders(url) } },
+          signal,
+        );
+        if (!response.ok) {
+          void response.body?.cancel().catch(() => {});
+          return undefined;
+        }
+        return parseQueueStatus(JSON.parse(await readResponseText(response.body, signal, 16_384)));
       });
-      if (!response.ok) throw new Error(`queue status ${response.status}`);
-      status = parseQueueStatus(await response.json());
       if (!status) throw new Error("queue status is not JSON");
     } catch (error) {
       // An abort must surface as an abort, never as a quiet timeout.
       if (options.signal?.aborted) throw error;
       failures += 1;
-      if (failures >= MAX_CONSECUTIVE_POLL_FAILURES) return { ready: false, waitedMs };
+      if (failures >= MAX_CONSECUTIVE_POLL_FAILURES) return { ready: false, waitedMs: elapsed() };
       status = undefined;
     }
 
     if (status) {
       failures = 0;
-      if (status.serviceAvailable === false) return { ready: false, waitedMs };
-      if (status.isQueued === false) return { ready: true, waitedMs };
+      if (status.serviceAvailable === false) return { ready: false, waitedMs: elapsed() };
+      if (status.isQueued === false) return { ready: true, waitedMs: elapsed() };
       if (status.retryAfterSeconds !== undefined) {
         // The server's hint can only shorten the re-ask interval, never
         // below 5s; the caller's base interval is the ceiling.
@@ -151,9 +141,6 @@ export async function waitForQueueSlot(options: WaitForQueueSlotOptions): Promis
       }
     }
 
-    const remainingMs = maxWaitMs - waitedMs;
-    const sleepMs = Math.min(intervalMs, remainingMs);
-    await sleepWithAbort(sleepMs, options.signal);
-    waitedMs += sleepMs;
+    await sleepWithAbort(Math.min(intervalMs, maxWaitMs - elapsed()), options.signal);
   }
 }

@@ -31,6 +31,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   clearQoderSessionCaches();
@@ -229,6 +230,27 @@ describe("refreshSession", () => {
     expect(a.access).toBe("jt-new");
     expect(b.access).toBe("jt-new");
     expect(calls).toBe(1);
+  });
+
+  it("times out a stalled shared renewal and clears it for the next caller", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const stalled = new Response(new ReadableStream<Uint8Array>({ cancel }));
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(stalled)
+      .mockResolvedValueOnce(jsonResponse({ token: "jt-new", refresh_token: "jrt-new" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const first = refreshSession(jobSession(), "global");
+    expect(refreshSession(jobSession(), "global")).toBe(first);
+    const failure = expect(first).rejects.toThrow(/timed out.*credential renewal/i);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await failure;
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(stalled.body?.locked).toBe(false);
+    await expect(refreshSession(jobSession(), "global")).resolves.toMatchObject({ access: "jt-new" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("does not spend a refresh token twice: a stale credential follows the renewal", async () => {

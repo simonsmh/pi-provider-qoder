@@ -180,6 +180,7 @@ export async function resolveQoderIdentity(
   accessToken: string,
   providerID: string,
   mode: QoderMode,
+  signal?: AbortSignal,
 ): Promise<QoderSession> {
   const region = getQoderRegionConfig(mode);
   const cacheKey = `${providerID}:${accessToken}`;
@@ -192,7 +193,8 @@ export async function resolveQoderIdentity(
     return cached;
   }
 
-  const info = await fetchUserInfo(accessToken, mode);
+  const info = await fetchUserInfo(accessToken, mode, signal);
+  signal?.throwIfAborted();
   const machineID = getMachineId();
   const creds: QoderSession = {
     access: accessToken,
