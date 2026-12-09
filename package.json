@@ -56,8 +56,8 @@
   },
   "homepage": "https://github.com/simonsmh/pi-provider-qoder#readme",
   "overrides": {
-    "undici": "8.12.2",
-    "cross-spawn": "7.1.0",
-    "minimatch": "11.0.8"
+    "undici": "8.12.4",
+    "cross-spawn": "7.1.2",
+    "minimatch": "11.0.9"
   }
 }
