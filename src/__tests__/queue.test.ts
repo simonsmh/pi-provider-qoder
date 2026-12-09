@@ -75,6 +75,7 @@ describe("waitForQueueSlot", () => {
   }
 
   it("is ready on the first poll without sleeping", async () => {
+    vi.useFakeTimers();
     mockStatusSequence([queueBody({ isQueued: false })]);
     const result = await waitForQueueSlot({
       baseUrl: BASE,
@@ -87,6 +88,26 @@ describe("waitForQueueSlot", () => {
     expect(result).toEqual({ ready: true, waitedMs: 0 });
     expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(globalThis.fetch).mock.calls[0][0] as string).toContain("queue/status");
+  });
+
+  it("counts a stalled status request against the queue budget", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const response = new Response(new ReadableStream<Uint8Array>({ cancel }));
+    globalThis.fetch = vi.fn(async () => response);
+    const pending = waitForQueueSlot({
+      baseUrl: BASE,
+      recordID: "set-1",
+      modelKey: "qfmodel",
+      buildHeaders: HEADERS,
+      maxWaitMs: 100,
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(response.body?.locked).toBe(false);
+    await expect(pending).resolves.toEqual({ ready: false, waitedMs: 100 });
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("polls until the slot frees", async () => {
@@ -128,6 +149,7 @@ describe("waitForQueueSlot", () => {
   });
 
   it("returns false immediately when the model reports itself unavailable", async () => {
+    vi.useFakeTimers();
     mockStatusSequence([queueBody({ serviceAvailable: false })]);
     const result = await waitForQueueSlot({
       baseUrl: BASE,
