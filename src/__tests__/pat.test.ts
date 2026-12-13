@@ -112,6 +112,9 @@ describe("recorded-format PAT protocol fixtures", () => {
       userID: body.id,
       email: body.email,
       name: body.name,
+      // The recorded fixture is a personal account: no organization.
+      organizationId: "",
+      organizationName: "",
     });
   });
 });

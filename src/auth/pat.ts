@@ -28,6 +28,36 @@ export interface PatExchangeResult {
   expiresAt: number;
 }
 
+/**
+ * The organization a Teams/enterprise account belongs to, as Qoder's CLI
+ * reads it from user info: `organization_id` / `organization_name`, or a
+ * nested `organization` object. A personal account names none.
+ * Mirrors magpie's `orgOf` (magpie-community/plugins, packages/qoder).
+ */
+export function parseOrganization(info: Record<string, unknown>): {
+  organizationId: string;
+  organizationName: string;
+} {
+  const org =
+    info.organization && typeof info.organization === "object" ? (info.organization as Record<string, unknown>) : {};
+  const str = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+  return {
+    organizationId:
+      str(info.organization_id) ||
+      str(info.organizationId) ||
+      str(info.orgId) ||
+      str(org.id) ||
+      str(org.org_id) ||
+      str(org.orgId),
+    organizationName:
+      str(info.organization_name) ||
+      str(info.organizationName) ||
+      str(org.name) ||
+      str(org.org_name) ||
+      str(org.orgName),
+  };
+}
+
 export function isPatRefresh(refresh: string): boolean {
   return refresh.startsWith(`${PAT_REFRESH_PREFIX}|`);
 }
@@ -110,10 +140,12 @@ export async function fetchUserInfo(
   jobToken: string,
   mode: QoderMode,
   signal?: AbortSignal,
-): Promise<{ userID: string; email: string; name: string }> {
+): Promise<{ userID: string; email: string; name: string; organizationId: string; organizationName: string }> {
   let userID = "";
   let email = "";
   let name = "";
+  let organizationId = "";
+  let organizationName = "";
   try {
     const res = await fetchWithSignal(
       getQoderUserInfoURL(mode),
@@ -136,17 +168,26 @@ export async function fetchUserInfo(
         email?: string;
         name?: string;
         username?: string;
+        organization_id?: string;
+        organization_name?: string;
+        organization?: Record<string, unknown>;
       };
       userID = info.id || "";
       email = info.email || "";
       name = info.name || info.username || "";
+      // A personal account names no organization; a Teams/enterprise one
+      // names its organization here. The fields are kept on the session so
+      // enterprise requests can carry them (see cosy.ts).
+      const org = parseOrganization(info as unknown as Record<string, unknown>);
+      organizationId = org.organizationId;
+      organizationName = org.organizationName;
     } else {
       void res.body?.cancel().catch(() => {});
     }
   } catch {
     signal?.throwIfAborted();
   }
-  return { userID, email, name };
+  return { userID, email, name, organizationId, organizationName };
 }
 
 /**
@@ -163,7 +204,7 @@ export async function credentialsFromPat(
 ): Promise<OAuthCredentials> {
   const region = getQoderRegionConfig(mode);
   const { jobToken, jobRefreshToken, expiresAt } = await exchangeJobToken(pat, mode, signal);
-  const { userID, email, name } = await fetchUserInfo(jobToken, mode, signal);
+  const { userID, email, name, organizationId, organizationName } = await fetchUserInfo(jobToken, mode, signal);
   const machineID = getMachineId();
 
   return {
@@ -174,6 +215,8 @@ export async function credentialsFromPat(
     email: email || region.userEmailFallback,
     name: name || region.userNameFallback,
     machineID,
+    organizationId,
+    organizationName,
     pat,
     patAuth: true,
   } as QoderSession;

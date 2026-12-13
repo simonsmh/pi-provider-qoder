@@ -202,6 +202,8 @@ export async function resolveQoderIdentity(
     email: info.email || region.userEmailFallback,
     name: info.name || region.userNameFallback,
     machineID,
+    organizationId: info.organizationId,
+    organizationName: info.organizationName,
     refresh: "",
     expires: 0,
   };
@@ -210,8 +212,11 @@ export async function resolveQoderIdentity(
   return creds;
 }
 
-export async function loginQoderForMode(callbacks: OAuthLoginCallbacks, mode: QoderMode): Promise<OAuthCredentials> {
-  const providerID = getQoderRegionConfig(mode).providerID;
+export async function loginQoderForMode(
+  callbacks: OAuthLoginCallbacks,
+  mode: QoderMode,
+  providerID: string = getQoderRegionConfig(mode).providerID,
+): Promise<OAuthCredentials> {
   // 1. Try environment variables first (PAT). A PAT (pt-...) must be exchanged
   //    for a short-lived job token before it can be used — credentialsFromPat
   //    handles the exchange + identity resolution.

@@ -48,6 +48,29 @@ device token instead of failing login. A chat answered `401/403 "Login
 expired" (105)` is renewed once and retried; a job refresh that lapses
 falls back to re-exchanging the stored PAT.
 
+### `qoder-enterprise` (organization models, opt-in, test build)
+
+Organization models (`source: "organization"` in the catalog) are served by
+the same public hosts as the personal providers — no separate enterprise
+host, no Qoder Agent SDK. This provider reuses the personal providers'
+protocol (device flow + job token, COSY envelope, `agent_chat_generation`)
+and only lists organization models, sending the account's organization on
+its chat requests (`Cosy-Organization-Id` / `Cosy-Organization-Tags`).
+
+```bash
+export PI_PROVIDER_QODER_ENTERPRISE=1
+pi --provider qoder-enterprise --model <org-model>
+```
+
+- Login: `/login qoder-enterprise` (same PAT prompt / device flow, global site).
+  An environment PAT also logs it in at startup, under its own credential record.
+- `/qoder-enterprise-refresh` reloads the organization model list.
+- Test status: no organization account was available while building this, so
+  the live behaviour is unverified — whether `/model/list` returns the
+  organization entries for the account, and whether chat accepts them with
+  the organization headers. The endpoint conclusion and the open questions
+  are in `src/enterprise/models.ts` and `src/cosy.ts`.
+
 ## Models
 
 Model IDs are the catalog `display_name` with whitespace stripped. After login, `/model` lists what that region offers.

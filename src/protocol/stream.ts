@@ -22,6 +22,7 @@ import { buildAuthHeaders, getMachineId } from "../cosy.js";
 import { getGatewayCosyVersion } from "../cosy-version.js";
 import { applyQoderCredits } from "../credits.js";
 import { rememberChatBaseUrl, rotateChatEndpoint } from "../endpoints.js";
+import { ENTERPRISE_PROVIDER_ID } from "../enterprise/models.js";
 import { getQoderChatBaseUrl, getQoderChatURL, getQoderRegionConfig } from "../region.js";
 import { qoderEncodeBody } from "./encoding.js";
 import { QUEUE_MAX_WAIT_MS, waitForQueueSlot } from "./queue.js";
@@ -837,6 +838,17 @@ export function streamQoder(
           name,
           email,
           machineID,
+          // The organization pair goes only on enterprise requests: the
+          // personal providers keep sending the empty pair, as before.
+          // The identity carries it when the account belongs to an
+          // organization (read from user info at login); a session without
+          // it sends the empty pair, i.e. today's behaviour.
+          ...(model.provider === ENTERPRISE_PROVIDER_ID
+            ? {
+                organizationId: ident.organizationId,
+                organizationName: ident.organizationName,
+              }
+            : {}),
         });
       let headers = signRequest();
       const prepareRetry = () => {
