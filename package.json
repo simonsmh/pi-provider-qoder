@@ -19,7 +19,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/index.js --external:@earendil-works/pi-ai --external:@earendil-works/pi-coding-agent --external:@earendil-works/pi-ai/compat",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/index.js --external:@earendil-works/pi-ai --external:@earendil-works/pi-coding-agent --external:@earendil-works/pi-ai/compat --external:zod",
     "check": "node node_modules/typescript/bin/tsc --noEmit",
     "lint": "node node_modules/@biomejs/biome/bin/biome check .",
     "lint:fix": "node node_modules/@biomejs/biome/bin/biome check --write .",
@@ -31,6 +31,14 @@
     "prepublishOnly": "npm run check && node scripts/sync-marketplace-version.mjs --check && npm run build",
     "demo:credits": "tsx scripts/demo-credit-footer.ts",
     "release:sync-marketplace": "node scripts/sync-marketplace-version.mjs"
+  },
+  "peerDependencies": {
+    "@qoder-ai/qoder-agent-sdk": "^1.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@qoder-ai/qoder-agent-sdk": {
+      "optional": true
+    }
   },
   "pi": {
     "extensions": [
@@ -46,6 +54,9 @@
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "zod": "^4.0.0"
   },
   "repository": {
     "type": "git",

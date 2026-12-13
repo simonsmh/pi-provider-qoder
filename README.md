@@ -21,7 +21,7 @@ Inside pi:
 
 ## Providers
 
-Both providers register together.
+The two personal providers register together. The enterprise provider is opt-in (see below).
 
 ### `qoder` (global)
 
@@ -48,7 +48,48 @@ device token instead of failing login. A chat answered `401/403 "Login
 expired" (105)` is renewed once and retried; a job refresh that lapses
 falls back to re-exchanging the stored PAT.
 
-## Models
+### `qoder-enterprise` (organization models, opt-in)
+
+Qoder models that belong to an organization are not served by the chat
+endpoints above; the official Qoder runtime is the only client that can
+reach them. This provider drives that runtime through the official
+[`@qoder-ai/qoder-agent-sdk`](https://www.npmjs.com/package/@qoder-ai/qoder-agent-sdk),
+so it uses the `qodercli` login rather than `/login`.
+
+```bash
+pi install npm:pi-provider-qoder
+cd "$(dirname "$(npm root -g)")"   # or the directory holding pi-provider-qoder
+npm install @qoder-ai/qoder-agent-sdk
+qodercli login
+export PI_PROVIDER_QODER_ENTERPRISE=1
+pi --provider qoder-enterprise --model ultra
+```
+
+The SDK is an optional peer dependency: nothing is installed or downloaded
+until you install it yourself, and without the environment variable the
+provider is not registered. Install it where Node resolves packages for
+`pi-provider-qoder` (the same `node_modules`, or one above it).
+
+- Models: the runtime's catalog, filtered to `source: "organization"`.
+  IDs are the lower-cased display name (`ultra`, `qwen4-max`) when it is
+  ASCII, otherwise the runtime's id. `/model` lists them.
+- `/qoder-enterprise-refresh` reloads the catalog; otherwise it is cached
+  for an hour under `~/.pi/agent/qoder-enterprise-models-cache.json`.
+- `PI_PROVIDER_QODER_ENTERPRISE_DEBUG=1` logs each turn's tool calls and stop reason.
+
+How it works, and what that costs:
+
+- Every pi turn is one `query()` with `maxTurns: 1`. The conversation so far
+  is sent as a single prompt with `[User]`, `[Assistant]` and `[Tool results]`
+  sections, so there is no cross-turn prompt caching.
+- pi's tools are exposed to the runtime as an in-process MCP server whose
+  handlers only acknowledge the call. The model answers with native
+  `tool_use` blocks, which come back as pi tool calls; pi still executes
+  them under its own permission system.
+- Usage and credits are not reported, so cost shows as zero.
+- Some models now and then repeat a tool call whose result is already in the
+  transcript. pi runs it again like any other call; the next turn answers.
+
 
 Model IDs are the catalog `display_name` with whitespace stripped. After login, `/model` lists what that region offers.
 

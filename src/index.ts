@@ -12,6 +12,7 @@ import { fetchQoderUsageForMode } from "./auth/usage.js";
 import { getCachedModels, isCacheStale, staticCnModels, staticModels, updateQoderModelsCache } from "./catalog.js";
 import { registerQoderCreditDisplay } from "./credit-display.js";
 import { applyCachedChatEndpoint, refreshChatEndpoint } from "./endpoints.js";
+import { isEnterpriseEnabled, registerQoderEnterpriseProvider } from "./enterprise/index.js";
 import { streamQoder } from "./protocol/stream.js";
 import { getQoderBaseUrl, getQoderRegionConfig, QODER_MODES, type QoderMode } from "./region.js";
 import { checkForUpdate } from "./update-check.js";
@@ -220,4 +221,10 @@ export default async function (pi: ExtensionAPI) {
 
   for (const mode of QODER_MODES) registerQoderProvider(pi, mode);
   registerQoderCreditDisplay(pi);
+
+  // Enterprise (organization) models are only reachable through the Qoder
+  // runtime, so they are a separate opt-in provider.
+  if (isEnterpriseEnabled()) {
+    await registerQoderEnterpriseProvider(pi);
+  }
 }
