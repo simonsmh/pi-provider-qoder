@@ -10,7 +10,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { ZERO_COST } from "../catalog.js";
 import { renderTranscript, splitTranscript } from "./history.js";
-import { ENTERPRISE_API, ENTERPRISE_PROVIDER_ID, getSdkModelId } from "./models.js";
+import { ENTERPRISE_API, ENTERPRISE_PROVIDER_ID, getSdkModelId, trackEnterpriseTurn } from "./models.js";
 import { loadZod, type QoderAgentSdk, type SdkMessage, type SdkStreamEvent, type SdkUsage } from "./sdk.js";
 import { createToolServer, hostNote } from "./tools.js";
 
@@ -273,6 +273,6 @@ export function streamQoderEnterprise(
     }
   };
 
-  void run();
+  void trackEnterpriseTurn(run);
   return stream;
 }

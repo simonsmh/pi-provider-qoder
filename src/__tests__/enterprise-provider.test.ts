@@ -10,7 +10,9 @@ import {
   isEnterpriseCacheStale,
   refreshEnterpriseModels,
   selectEnterpriseModels,
+  shutdownDaemonWhenIdle,
   toEnterpriseModels,
+  trackEnterpriseTurn,
 } from "../enterprise/models.js";
 import { type QoderAgentSdk, type SdkModelInfo, setSdkForTests } from "../enterprise/sdk.js";
 
@@ -116,6 +118,29 @@ describe("fetchEnterpriseModels", () => {
     const { sdk } = fakeSdk(error);
 
     await expect(fetchEnterpriseModels(sdk)).rejects.toThrow("not logged in");
+    expect(sdk.shutdownDaemon).toHaveBeenCalledOnce();
+  });
+});
+
+describe("daemon shutdown", () => {
+  it("keeps the daemon running while a turn is streaming, and stops it once idle", async () => {
+    const { sdk } = fakeSdk([[organization()]]);
+
+    await trackEnterpriseTurn(async () => {
+      await fetchEnterpriseModels(sdk);
+      expect(sdk.shutdownDaemon).not.toHaveBeenCalled();
+    });
+    expect(sdk.shutdownDaemon).not.toHaveBeenCalled();
+
+    await shutdownDaemonWhenIdle(sdk);
+    expect(sdk.shutdownDaemon).toHaveBeenCalledOnce();
+  });
+
+  it("releases the turn when the stream fails", async () => {
+    const { sdk } = fakeSdk([]);
+
+    await expect(trackEnterpriseTurn(async () => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
+    await shutdownDaemonWhenIdle(sdk);
     expect(sdk.shutdownDaemon).toHaveBeenCalledOnce();
   });
 });

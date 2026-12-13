@@ -123,9 +123,31 @@ export async function fetchEnterpriseModels(sdk: QoderAgentSdk): Promise<SdkMode
       all = await daemon.getModels();
     }
   } finally {
-    await sdk.shutdownDaemon().catch(() => {});
+    await shutdownDaemonWhenIdle(sdk);
   }
   return selectEnterpriseModels(all);
+}
+
+/**
+ * Turns and model refreshes share one runtime daemon. Stopping it while a turn
+ * is still streaming makes the SDK write to its closed input stream, which
+ * crashes the host as an unhandled error event. The daemon is left running
+ * until the next idle refresh or the session ends.
+ */
+let activeTurns = 0;
+
+export async function trackEnterpriseTurn(run: () => Promise<void>): Promise<void> {
+  activeTurns += 1;
+  try {
+    await run();
+  } finally {
+    activeTurns -= 1;
+  }
+}
+
+export async function shutdownDaemonWhenIdle(sdk: QoderAgentSdk): Promise<void> {
+  if (activeTurns > 0) return;
+  await sdk.shutdownDaemon().catch(() => {});
 }
 
 /** Live organization models when the host allows network, otherwise the cache. */

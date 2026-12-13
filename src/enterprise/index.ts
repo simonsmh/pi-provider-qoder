@@ -8,6 +8,7 @@ import {
   isEnterpriseCacheStale,
   type QoderEnterpriseModel,
   refreshEnterpriseModels,
+  shutdownDaemonWhenIdle,
 } from "./models.js";
 import { loadSdk, type QoderAgentSdk } from "./sdk.js";
 import { streamQoderEnterprise } from "./stream.js";
@@ -57,11 +58,20 @@ export async function registerQoderEnterpriseProvider(pi: ExtensionAPI): Promise
     });
   };
 
+  // The host asks for the models several times in a row; one fetch serves them all.
+  let refreshInFlight: Promise<QoderEnterpriseModel[]> | null = null;
+  const refreshLive = (): Promise<QoderEnterpriseModel[]> => {
+    refreshInFlight ??= refreshEnterpriseModels(sdk, true).finally(() => {
+      refreshInFlight = null;
+    });
+    return refreshInFlight;
+  };
+
   register(cachedEnterpriseModels());
   // First use: the provider starts with no models, so fill the cache without
   // holding up registration.
   if (cachedEnterpriseModels().length === 0) {
-    void refreshEnterpriseModels(sdk, true)
+    void refreshLive()
       .then(register)
       .catch(() => {});
   }
@@ -69,14 +79,14 @@ export async function registerQoderEnterpriseProvider(pi: ExtensionAPI): Promise
   pi.registerCommand("qoder-enterprise-refresh", {
     description: "Refresh the Qoder enterprise (organization) model list",
     handler: async (_args, ctx) => {
-      const models = await refreshEnterpriseModels(sdk, true);
+      const models = await refreshLive();
       register(models);
       ctx.ui.notify(`Qoder enterprise: ${models.length} models`, "info");
     },
   });
 
   pi.on("session_shutdown", async () => {
-    await sdk.shutdownDaemon().catch(() => {});
+    await shutdownDaemonWhenIdle(sdk);
   });
   return true;
 }
