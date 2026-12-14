@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
   Api,
@@ -13,7 +13,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearQoderAuthMemCache, saveCredentialsToAuthFile } from "../auth/oauth.js";
 import { credentialsFromPat, fetchUserInfo, parseOrganization } from "../auth/pat.js";
 import { normalizeSession } from "../auth/session.js";
-import { clearQoderModelsMemCache, type QoderModelDef } from "../catalog.js";
+import {
+  clearQoderModelsMemCache,
+  getCachedModelConfig,
+  getCachedModels,
+  type QoderModelDef,
+  updateQoderModelsCache,
+} from "../catalog.js";
 import { buildAuthHeaders } from "../cosy.js";
 import { isEnterpriseEnabled, registerQoderEnterpriseProvider } from "../enterprise/index.js";
 import { ENTERPRISE_PROVIDER_ID, enterpriseModelsForProvider, selectEnterpriseModels } from "../enterprise/models.js";
@@ -200,7 +206,16 @@ describe("enterprise model selection", () => {
       NoSource: { key: "nosrc", display_name: "No Source", enable: true },
     };
     if (withOrg) {
-      configs.UltraOrg = { key: "ultra-org", display_name: "Ultra Org", source: "organization", enable: true };
+      // Cached shape of a real byok_enterprise entry, as updateQoderModelsCache
+      // stores it: mode-<hex> key, format and server_scene kept as served.
+      configs.UltraOrg = {
+        key: "mode-0123abcd",
+        display_name: "Ultra Org",
+        source: "organization",
+        enable: true,
+        format: "responses",
+        server_scene: "byok_enterprise",
+      };
     }
     writeFileSync(cachePath(), JSON.stringify({ updatedAt: Date.now(), models, configs }), "utf-8");
     clearQoderModelsMemCache();
@@ -226,6 +241,127 @@ describe("enterprise model selection", () => {
   it("lists nothing when the cache has no organization models", () => {
     seedModelCache(false);
     expect(enterpriseModelsForProvider()).toEqual([]);
+  });
+});
+
+// ── Catalog merge: byok_enterprise ─────────────────────────────────────────
+//
+// Measured on an organization account (2026-12-14): /model/list puts the
+// source=organization entries in the top-level `byok_enterprise` array
+// (with an empty `byok_enterprise_multimodal` beside it), not in the chat
+// scene, which holds only personal system models. updateQoderModelsCache
+// must merge that array or qoder-enterprise lists 0 models.
+
+describe("enterprise catalog merge (byok_enterprise)", () => {
+  const cachePath = () => join(process.env.HOME as string, ".pi", "agent", "qoder-models-cache.json");
+
+  const personalEntry = { key: "fast", display_name: "Fast Personal", source: "system", enable: true };
+  const orgEntry = {
+    key: "mode-0123abcd",
+    display_name: "Ultra Org",
+    source: "organization",
+    enable: true,
+    format: "responses",
+    server_scene: "byok_enterprise",
+    is_reasoning: true,
+    context_config: {
+      "200K": { token_count: 200_000, is_default: true },
+      "400K": { token_count: 400_000 },
+    },
+  };
+  const secondOrgEntry = {
+    key: "mode-4567efab",
+    display_name: "Second Org",
+    source: "organization",
+    enable: true,
+    format: "openai",
+    server_scene: "byok_enterprise",
+  };
+
+  beforeEach(() => {
+    clearQoderModelsMemCache();
+    rmSync(cachePath(), { force: true });
+    clearQoderModelsMemCache();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function stubModelList(body: unknown): void {
+    // URL-aware: updateQoderModelsCache first refreshes the COSY version
+    // from repo.qoder.com; that call must not consume the catalog fixture.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: unknown) =>
+        String(url).includes("repo.qoder.com")
+          ? new Response("[]", { status: 200 })
+          : new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }),
+      ),
+    );
+  }
+
+  it("merges byok_enterprise organization entries into the cache", async () => {
+    stubModelList({
+      chat: [personalEntry],
+      byok_enterprise: [orgEntry, secondOrgEntry],
+      byok_enterprise_multimodal: [],
+    });
+
+    await updateQoderModelsCache("jt-1", "u-1", "A", "a@b.c", "global");
+
+    const models = getCachedModels("global");
+    expect(models.map((m) => m.id)).toEqual(["FastPersonal", "UltraOrg", "SecondOrg"]);
+    // Same per-entry handling as chat entries: reasoning and the largest
+    // advertised context window carry over.
+    expect(models.find((m) => m.id === "UltraOrg")?.reasoning).toBe(true);
+    expect(models.find((m) => m.id === "UltraOrg")?.contextWindow).toBe(400_000);
+    // Stored as served, no invented fields.
+    const cache = JSON.parse(readFileSync(cachePath(), "utf-8"));
+    expect(cache.configs.UltraOrg).toEqual(orgEntry);
+    expect(cache.configs.SecondOrg).toEqual(secondOrgEntry);
+    expect(getCachedModelConfig("UltraOrg", "global")).toMatchObject({
+      key: "mode-0123abcd",
+      source: "organization",
+      format: "responses",
+      server_scene: "byok_enterprise",
+    });
+    expect(selectEnterpriseModels(models, "global").map((m) => m.id)).toEqual(["UltraOrg", "SecondOrg"]);
+    expect(enterpriseModelsForProvider().map((m) => m.id)).toEqual(["UltraOrg", "SecondOrg"]);
+  });
+
+  it("dedupes by model id with the chat entry winning", async () => {
+    stubModelList({
+      chat: [{ key: "shared", display_name: "Shared Model", source: "system", enable: true }],
+      byok_enterprise: [
+        {
+          key: "mode-89abcdef",
+          display_name: "Shared Model",
+          source: "organization",
+          enable: true,
+          format: "openai",
+          server_scene: "byok_enterprise",
+        },
+        orgEntry,
+      ],
+    });
+
+    await updateQoderModelsCache("jt-1", "u-1", "A", "a@b.c", "global");
+
+    const models = getCachedModels("global");
+    expect(models.map((m) => m.id)).toEqual(["SharedModel", "UltraOrg"]);
+    expect(getCachedModelConfig("SharedModel", "global")).toMatchObject({ key: "shared", source: "system" });
+    expect(selectEnterpriseModels(models, "global").map((m) => m.id)).toEqual(["UltraOrg"]);
+  });
+
+  it("caches organization entries even when the chat scene is empty", async () => {
+    stubModelList({ chat: [], byok_enterprise: [orgEntry], byok_enterprise_multimodal: [] });
+
+    await updateQoderModelsCache("jt-1", "u-1", "A", "a@b.c", "global");
+
+    const models = getCachedModels("global");
+    expect(models.map((m) => m.id)).toEqual(["UltraOrg"]);
+    expect(selectEnterpriseModels(models, "global").map((m) => m.id)).toEqual(["UltraOrg"]);
   });
 });
 
@@ -278,7 +414,14 @@ describe("registerQoderEnterpriseProvider", () => {
           },
         ],
         configs: {
-          UltraOrg: { key: "ultra-org", display_name: "Ultra Org", source: "organization", enable: true },
+          UltraOrg: {
+            key: "mode-0123abcd",
+            display_name: "Ultra Org",
+            source: "organization",
+            enable: true,
+            format: "responses",
+            server_scene: "byok_enterprise",
+          },
           FastPersonal: { key: "fast", display_name: "Fast Personal", source: "personal", enable: true },
         },
       }),
@@ -378,7 +521,14 @@ describe("enterprise chat carries the organization", () => {
           },
         ],
         configs: {
-          UltraOrg: { key: "ultra-org", display_name: "Ultra Org", source: "organization", enable: true },
+          UltraOrg: {
+            key: "mode-0123abcd",
+            display_name: "Ultra Org",
+            source: "organization",
+            enable: true,
+            format: "responses",
+            server_scene: "byok_enterprise",
+          },
           FastPersonal: { key: "fast", display_name: "Fast Personal", source: "personal", enable: true },
         },
       }),

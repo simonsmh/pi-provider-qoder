@@ -726,14 +726,31 @@ export async function updateQoderModelsCache(
       return;
     }
 
-    const resData = (await response.json()) as { chat?: QoderModelEntry[] };
-    const chatModels = resData.chat || [];
-    if (chatModels.length === 0) return;
+    const resData = (await response.json()) as {
+      chat?: QoderModelEntry[];
+      byok_enterprise?: QoderModelEntry[];
+    };
+    const chatModels = Array.isArray(resData.chat) ? resData.chat : [];
+    // Organization models are not in the chat/assistant scenes: /model/list
+    // returns them in the top-level `byok_enterprise` array (measured on an
+    // organization account, 2026-12-14), alongside an empty
+    // `byok_enterprise_multimodal`. Merge them into the same cache with the
+    // exact same per-entry handling, keeping each entry as served
+    // (`source: "organization"`, `format`, `server_scene: "byok_enterprise"`,
+    // `mode-<hex>` keys) so selectEnterpriseModels can find them.
+    const enterpriseModels = Array.isArray(resData.byok_enterprise) ? resData.byok_enterprise : [];
+    if (chatModels.length === 0 && enterpriseModels.length === 0) return;
 
     const newModels: QoderModelDef[] = [];
     const configs: Record<string, QoderModelEntry> = {};
+    const seenModelIds = new Set<string>();
 
-    for (const entry of chatModels) {
+    // Chat first, then byok_enterprise. Dedupe by the pi-visible model id
+    // (display_name, whitespace stripped), first entry wins: configs are
+    // keyed by that id, so two entries sharing it cannot both be kept, and
+    // a chat entry keeps priority over the same model listed again under
+    // byok_enterprise.
+    for (const entry of [...chatModels, ...enterpriseModels]) {
       const key = entry.key;
       // Keep plan-disabled models listed so a configured model still resolves
       // and the request surfaces Qoder's quota error (403 code 112) instead of
@@ -756,6 +773,9 @@ export async function updateQoderModelsCache(
       // pi-visible id. The config stores the upstream key under that id for
       // request-time use.
       const modelInfo = { id: toQoderModelId(display), name: display };
+
+      if (seenModelIds.has(modelInfo.id)) continue;
+      seenModelIds.add(modelInfo.id);
 
       configs[modelInfo.id] = entry;
 

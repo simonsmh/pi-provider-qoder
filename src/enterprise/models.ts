@@ -47,18 +47,22 @@ export const ENTERPRISE_MODE: QoderMode = "global";
  * magpie serves those on their own hosts, but this test build does not wire
  * them.
  *
- * Unverified without an organization account: whether /model/list for a
- * login actually returns the `source: "organization"` entries (issue #71
- * says the catalog carries them), and whether the chat endpoint accepts
- * them once the request carries the organization. That is what the liukoo
- * test run has to answer.
+ * Verified on an organization account (2026-12-14): userinfo returns
+ * organization_id/name, /model/list carries the `source: "organization"`
+ * entries in its top-level `byok_enterprise` array (not the chat/assistant
+ * scenes, which hold only personal system models), and chat accepts the
+ * organization models, with the organization headers not required. The
+ * catalog cache merges `byok_enterprise` so those entries are selectable
+ * below.
  */
 
 /** Only the organization's models are enterprise models; the rest are personal ones. */
 export function selectEnterpriseModels(models: QoderModelDef[], mode: QoderMode): QoderModelDef[] {
-  // The catalog fetch stores every entry (it never filters on `source`),
-  // so organization models are already in the shared per-mode cache when
-  // the account has them. The enterprise provider lists only those.
+  // The catalog fetch merges the chat scene and the top-level
+  // `byok_enterprise` array (where /model/list puts organization models)
+  // into the shared per-mode cache without filtering on `source`, so
+  // organization models are in the cache when the account has them. The
+  // enterprise provider lists only those.
   return models.filter((model) => getCachedModelConfig(model.id, mode)?.source === "organization");
 }
 
