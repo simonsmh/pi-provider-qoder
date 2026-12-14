@@ -408,6 +408,62 @@ describe("enterprise catalog merge (byok_enterprise)", () => {
     expect(enterpriseModelsForProvider().map((m) => m.id)).toEqual(["UltraOrg"]);
   });
 
+  it("keeps the cached personal section when the chat scene comes back empty", async () => {
+    // Measured on an organization account (2026-12-14): /model/list started
+    // returning an empty chat scene while byok_enterprise still held its
+    // entries, and each refresh rewrote the cache with an empty personal
+    // section, wiping the personal entries cached earlier. One reduced
+    // response must not do that: the personal section carries over, the
+    // enterprise section still refreshes.
+    stubModelList({ chat: [personalEntry], byok_enterprise: [orgEntry], byok_enterprise_multimodal: [] });
+    await updateQoderModelsCache("jt-1", "u-1", "A", "a@b.c", "global");
+    expect(getCachedModels("global").map((m) => m.id)).toEqual(["FastPersonal"]);
+
+    stubModelList({ chat: [], byok_enterprise: [orgEntry, secondOrgEntry], byok_enterprise_multimodal: [] });
+    await updateQoderModelsCache("jt-1", "u-1", "A", "a@b.c", "global");
+
+    expect(getCachedModels("global").map((m) => m.id)).toEqual(["FastPersonal"]);
+    expect(getCachedModelConfig("FastPersonal", "global")?.key).toBe("fast");
+    expect(getCachedEnterpriseModels("global").map((m) => m.id)).toEqual(["UltraOrg", "SecondOrg"]);
+    const cache = JSON.parse(readFileSync(cachePath(), "utf-8"));
+    expect(cache.models.map((m: { id: string }) => m.id)).toEqual(["FastPersonal"]);
+    expect(cache.configs).toEqual({ FastPersonal: personalEntry });
+    expect(cache.enterpriseModels.map((m: { id: string }) => m.id)).toEqual(["UltraOrg", "SecondOrg"]);
+  });
+
+  it("keeps the cached enterprise section when byok_enterprise comes back empty", async () => {
+    // Symmetric to the empty-chat case: a single response with no
+    // organization entries must not wipe the cached enterprise section,
+    // while the personal section still refreshes.
+    stubModelList({ chat: [personalEntry], byok_enterprise: [orgEntry], byok_enterprise_multimodal: [] });
+    await updateQoderModelsCache("jt-1", "u-1", "A", "a@b.c", "global");
+    expect(getCachedEnterpriseModels("global").map((m) => m.id)).toEqual(["UltraOrg"]);
+
+    const secondPersonalEntry = { key: "slow", display_name: "Slow Personal", source: "system", enable: true };
+    stubModelList({ chat: [personalEntry, secondPersonalEntry], byok_enterprise: [], byok_enterprise_multimodal: [] });
+    await updateQoderModelsCache("jt-1", "u-1", "A", "a@b.c", "global");
+
+    expect(getCachedModels("global").map((m) => m.id)).toEqual(["FastPersonal", "SlowPersonal"]);
+    expect(getCachedEnterpriseModels("global").map((m) => m.id)).toEqual(["UltraOrg"]);
+    expect(getCachedEnterpriseModelConfig("UltraOrg", "global")?.key).toBe("mode-0123abcd");
+    const cache = JSON.parse(readFileSync(cachePath(), "utf-8"));
+    expect(cache.enterpriseModels.map((m: { id: string }) => m.id)).toEqual(["UltraOrg"]);
+    expect(cache.enterpriseConfigs).toEqual({ UltraOrg: orgEntry });
+  });
+
+  it("leaves the cache untouched when both scenes come back empty", async () => {
+    stubModelList({ chat: [personalEntry], byok_enterprise: [orgEntry], byok_enterprise_multimodal: [] });
+    await updateQoderModelsCache("jt-1", "u-1", "A", "a@b.c", "global");
+    const before = readFileSync(cachePath(), "utf-8");
+
+    stubModelList({ chat: [], byok_enterprise: [], byok_enterprise_multimodal: [] });
+    await updateQoderModelsCache("jt-1", "u-1", "A", "a@b.c", "global");
+
+    expect(readFileSync(cachePath(), "utf-8")).toBe(before);
+    expect(getCachedModels("global").map((m) => m.id)).toEqual(["FastPersonal"]);
+    expect(getCachedEnterpriseModels("global").map((m) => m.id)).toEqual(["UltraOrg"]);
+  });
+
   it("reads a pre-split cache without an enterprise section as empty, hiding merged organization entries", () => {
     // Cache shape written before the split: organization entries merged into
     // the personal models/configs, no enterpriseModels/enterpriseConfigs.

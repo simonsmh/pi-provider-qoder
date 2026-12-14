@@ -905,12 +905,32 @@ export async function updateQoderModelsCache(
 
     if (personal.models.length === 0 && enterprise.models.length === 0) return;
 
+    // A single reduced response must not wipe a populated section. Measured
+    // on an organization account (2026-12-14): the chat scene came back
+    // empty while byok_enterprise still held its 15 entries, and writing
+    // that response as-is replaced the cached personal section with an
+    // empty one. So when one section builds empty, the previously cached
+    // section is carried over and only the non-empty section refreshes;
+    // with no previous cache the empty section is written empty (first
+    // refresh on an organization-only account). Tradeoff: if the server
+    // really removes every model in a section, the stale section survives
+    // until a later refresh returns a non-empty scene for it.
+    const previous = readParsedModelCache(mode);
+    const personalSection =
+      personal.models.length > 0 || !previous?.models?.length
+        ? personal
+        : { models: previous.models, configs: previous.configs ?? {} };
+    const enterpriseSection =
+      enterprise.models.length > 0 || !previous?.enterpriseModels?.length
+        ? enterprise
+        : { models: previous.enterpriseModels, configs: previous.enterpriseConfigs ?? {} };
+
     const cacheData: ParsedModelCache = {
       updatedAt: Date.now(),
-      models: personal.models,
-      configs: personal.configs,
-      enterpriseModels: enterprise.models,
-      enterpriseConfigs: enterprise.configs,
+      models: personalSection.models,
+      configs: personalSection.configs,
+      enterpriseModels: enterpriseSection.models,
+      enterpriseConfigs: enterpriseSection.configs,
     };
 
     writeParsedModelCache(mode, cacheData);
