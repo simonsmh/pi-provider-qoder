@@ -17,11 +17,17 @@ import {
 } from "@earendil-works/pi-ai";
 import { getCachedCredentials, resolveQoderIdentity, saveCredentialsToAuthFile } from "../auth/oauth.js";
 import { isLapsedAuthError, refreshSession } from "../auth/session.js";
-import { contextWindowFromCatalog, getCachedModelConfig, MAX_OUTPUT_TOKENS } from "../catalog.js";
+import {
+  contextWindowFromCatalog,
+  getCachedEnterpriseModelConfig,
+  getCachedModelConfig,
+  MAX_OUTPUT_TOKENS,
+} from "../catalog.js";
 import { buildAuthHeaders, getMachineId } from "../cosy.js";
 import { getGatewayCosyVersion } from "../cosy-version.js";
 import { applyQoderCredits } from "../credits.js";
 import { rememberChatBaseUrl, rotateChatEndpoint } from "../endpoints.js";
+import { ENTERPRISE_PROVIDER_ID } from "../enterprise/models.js";
 import { getQoderChatBaseUrl, getQoderChatURL, getQoderRegionConfig } from "../region.js";
 import { qoderEncodeBody } from "./encoding.js";
 import { QUEUE_MAX_WAIT_MS, waitForQueueSlot } from "./queue.js";
@@ -591,8 +597,14 @@ export function streamQoder(
 
       // Both providers expose the upstream display_name (whitespace stripped)
       // as the pi id. Read the original key from cached/static config so the
-      // gateway still receives identifiers such as `lite` or `qmodel`.
-      const modelConfig = getCachedModelConfig(model.id, providerMode);
+      // gateway still receives identifiers such as `lite` or `qmodel`. The
+      // enterprise provider reads the cache's enterprise section: a personal
+      // and an organization entry can share the id, and each must resolve to
+      // its own upstream key.
+      const modelConfig =
+        model.provider === ENTERPRISE_PROVIDER_ID
+          ? getCachedEnterpriseModelConfig(model.id, providerMode)
+          : getCachedModelConfig(model.id, providerMode);
       if (!modelConfig?.key) {
         throw new Error(`Unknown Qoder model id: ${model.id}`);
       }
@@ -837,6 +849,17 @@ export function streamQoder(
           name,
           email,
           machineID,
+          // The organization pair goes only on enterprise requests: the
+          // personal providers keep sending the empty pair, as before.
+          // The identity carries it when the account belongs to an
+          // organization (read from user info at login); a session without
+          // it sends the empty pair, i.e. today's behaviour.
+          ...(model.provider === ENTERPRISE_PROVIDER_ID
+            ? {
+                organizationId: ident.organizationId,
+                organizationName: ident.organizationName,
+              }
+            : {}),
         });
       let headers = signRequest();
       const prepareRetry = () => {

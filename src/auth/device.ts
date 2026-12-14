@@ -128,6 +128,8 @@ export async function runDeviceFlow(mode: QoderMode, callbacks: DeviceFlowCallba
     email,
     name,
     machineID,
+    organizationId: info.organizationId,
+    organizationName: info.organizationName,
     deviceToken: device.token,
     deviceRefresh: device.refreshToken,
   } as QoderSession;

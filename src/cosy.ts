@@ -53,6 +53,13 @@ export interface CosyCredentials {
   name: string;
   email: string;
   machineID?: string;
+  /**
+   * The account's organization (Teams/enterprise), read from user info at
+   * login. Only enterprise requests send it; the personal providers leave
+   * both headers empty, as before.
+   */
+  organizationId?: string;
+  organizationName?: string;
 }
 
 function rsaEncryptBase64(data: Buffer | string): string {
@@ -184,8 +191,16 @@ export function buildAuthHeaders(
     "Cosy-Bodylength": bodyLen,
     "Cosy-Sigpath": sigPath,
     "Cosy-Data-Policy": QoderDataPolicy,
-    "Cosy-Organization-Id": "",
-    "Cosy-Organization-Tags": "",
+    // The CLI's header set carries an organization pair, empty for
+    // personal accounts. magpie does NOT send these headers at all — its
+    // Teams accounts work because the token itself is org-scoped — so
+    // filling them here is CLI parity, and whether the server needs them
+    // for organization models is unverified (no org account here to test
+    // against). Only enterprise requests fill them; the personal providers
+    // keep sending the empty pair. `Tags` has no observed format; the org
+    // name is the only other org string the account carries.
+    "Cosy-Organization-Id": creds.organizationId || "",
+    "Cosy-Organization-Tags": creds.organizationName || "",
     "Login-Version": QoderLoginVersion,
     "X-Request-Id": crypto.randomUUID(),
   };

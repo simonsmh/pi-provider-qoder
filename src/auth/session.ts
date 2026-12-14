@@ -48,6 +48,15 @@ export interface QoderSession extends OAuthCredentials {
   pat?: string;
   /** True when this session's PAT is the renewal source. */
   patAuth?: boolean;
+  /**
+   * The organization this account belongs to (Teams/enterprise), as read
+   * from user info at login (`organization_id` / `organization_name`, or a
+   * nested `organization` object — magpie's `orgOf`). A personal account
+   * names none. Kept on the session so enterprise requests can carry it;
+   * the personal providers never send it.
+   */
+  organizationId?: string;
+  organizationName?: string;
   /** True when the device token itself is the chat token (Qoder CN). */
   deviceChat?: boolean;
   /**

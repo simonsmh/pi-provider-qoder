@@ -12,6 +12,7 @@ import { fetchQoderUsageForMode } from "./auth/usage.js";
 import { getCachedModels, isCacheStale, staticCnModels, staticModels, updateQoderModelsCache } from "./catalog.js";
 import { registerQoderCreditDisplay } from "./credit-display.js";
 import { applyCachedChatEndpoint, refreshChatEndpoint } from "./endpoints.js";
+import { isEnterpriseEnabled, registerQoderEnterpriseProvider } from "./enterprise/index.js";
 import { streamQoder } from "./protocol/stream.js";
 import { getQoderBaseUrl, getQoderRegionConfig, QODER_MODES, type QoderMode } from "./region.js";
 import { checkForUpdate } from "./update-check.js";
@@ -219,5 +220,18 @@ export default async function (pi: ExtensionAPI) {
   });
 
   for (const mode of QODER_MODES) registerQoderProvider(pi, mode);
+
+  // Enterprise (organization) models, opt-in and protocol-direct: no SDK.
+  // The provider reuses the global site's hosts and the existing chat path;
+  // see src/enterprise/models.ts for the endpoint conclusion.
+  if (isEnterpriseEnabled()) {
+    try {
+      await registerQoderEnterpriseProvider(pi);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[pi-provider-qoder] Enterprise provider failed to register: ${message}`);
+    }
+  }
+
   registerQoderCreditDisplay(pi);
 }
