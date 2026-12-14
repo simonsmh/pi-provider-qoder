@@ -17,7 +17,12 @@ import {
 } from "@earendil-works/pi-ai";
 import { getCachedCredentials, resolveQoderIdentity, saveCredentialsToAuthFile } from "../auth/oauth.js";
 import { isLapsedAuthError, refreshSession } from "../auth/session.js";
-import { contextWindowFromCatalog, getCachedModelConfig, MAX_OUTPUT_TOKENS } from "../catalog.js";
+import {
+  contextWindowFromCatalog,
+  getCachedEnterpriseModelConfig,
+  getCachedModelConfig,
+  MAX_OUTPUT_TOKENS,
+} from "../catalog.js";
 import { buildAuthHeaders, getMachineId } from "../cosy.js";
 import { getGatewayCosyVersion } from "../cosy-version.js";
 import { applyQoderCredits } from "../credits.js";
@@ -592,8 +597,14 @@ export function streamQoder(
 
       // Both providers expose the upstream display_name (whitespace stripped)
       // as the pi id. Read the original key from cached/static config so the
-      // gateway still receives identifiers such as `lite` or `qmodel`.
-      const modelConfig = getCachedModelConfig(model.id, providerMode);
+      // gateway still receives identifiers such as `lite` or `qmodel`. The
+      // enterprise provider reads the cache's enterprise section: a personal
+      // and an organization entry can share the id, and each must resolve to
+      // its own upstream key.
+      const modelConfig =
+        model.provider === ENTERPRISE_PROVIDER_ID
+          ? getCachedEnterpriseModelConfig(model.id, providerMode)
+          : getCachedModelConfig(model.id, providerMode);
       if (!modelConfig?.key) {
         throw new Error(`Unknown Qoder model id: ${model.id}`);
       }

@@ -1,5 +1,5 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { getCachedModelConfig, getCachedModels, type QoderModelDef } from "../catalog.js";
+import { getCachedEnterpriseModels } from "../catalog.js";
 import { getQoderBaseUrl, type QoderMode } from "../region.js";
 
 export const ENTERPRISE_PROVIDER_ID = "qoder-enterprise";
@@ -52,31 +52,23 @@ export const ENTERPRISE_MODE: QoderMode = "global";
  * entries in its top-level `byok_enterprise` array (not the chat/assistant
  * scenes, which hold only personal system models), and chat accepts the
  * organization models, with the organization headers not required. The
- * catalog cache merges `byok_enterprise` so those entries are selectable
- * below.
+ * catalog cache stores `byok_enterprise` in its enterprise section (see
+ * catalog.ts) so those entries are selectable below without leaking into
+ * the personal providers' lists.
  */
-
-/** Only the organization's models are enterprise models; the rest are personal ones. */
-export function selectEnterpriseModels(models: QoderModelDef[], mode: QoderMode): QoderModelDef[] {
-  // The catalog fetch merges the chat scene and the top-level
-  // `byok_enterprise` array (where /model/list puts organization models)
-  // into the shared per-mode cache without filtering on `source`, so
-  // organization models are in the cache when the account has them. The
-  // enterprise provider lists only those.
-  return models.filter((model) => getCachedModelConfig(model.id, mode)?.source === "organization");
-}
 
 /**
- * Organization models from the shared global catalog cache, as the
- * enterprise provider's model list. IDs reuse the existing
- * `toQoderModelId` mapping (display name, whitespace stripped) — no second
- * id scheme. An empty list means the cache has no organization models yet:
- * sign in (or refresh the catalog) and they appear when the account has
- * them; the static fallback list has no organization models.
+ * Organization models from the global catalog cache's enterprise section, as
+ * the enterprise provider's model list. IDs reuse the existing
+ * `toQoderModelId` mapping (display name, whitespace stripped) — the provider
+ * id distinguishes a same-name organization model from its personal twin, so
+ * no second id scheme is needed. An empty list means the cache has no
+ * enterprise section yet: sign in (or refresh the catalog) and they appear
+ * when the account has them; the static fallback list has no organization
+ * models.
  */
 export function enterpriseModelsForProvider(): Model<Api>[] {
-  const cached = getCachedModels(ENTERPRISE_MODE);
-  return selectEnterpriseModels(cached, ENTERPRISE_MODE).map(
+  return getCachedEnterpriseModels(ENTERPRISE_MODE).map(
     (m) =>
       ({
         ...m,

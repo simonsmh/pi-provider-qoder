@@ -33,9 +33,10 @@ export function isEnterpriseEnabled(): boolean {
 
 /**
  * Host-driven model refresh for the enterprise provider. The catalog cache
- * is shared per mode with the personal providers (see models.ts), so this
- * only refreshes that cache with the enterprise credential and re-reads the
- * organization subset. When no enterprise credential exists yet, the shared
+ * file is shared per mode with the personal providers, but organization
+ * models live in its enterprise section (see catalog.ts), so this only
+ * refreshes that cache with the enterprise credential and re-reads the
+ * organization section. When no enterprise credential exists yet, the shared
  * cache may already hold organization models from the `qoder` provider's
  * refresh of the same account.
  */

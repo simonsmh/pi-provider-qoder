@@ -15,6 +15,8 @@ import { credentialsFromPat, fetchUserInfo, parseOrganization } from "../auth/pa
 import { normalizeSession } from "../auth/session.js";
 import {
   clearQoderModelsMemCache,
+  getCachedEnterpriseModelConfig,
+  getCachedEnterpriseModels,
   getCachedModelConfig,
   getCachedModels,
   type QoderModelDef,
@@ -22,7 +24,8 @@ import {
 } from "../catalog.js";
 import { buildAuthHeaders } from "../cosy.js";
 import { isEnterpriseEnabled, registerQoderEnterpriseProvider } from "../enterprise/index.js";
-import { ENTERPRISE_PROVIDER_ID, enterpriseModelsForProvider, selectEnterpriseModels } from "../enterprise/models.js";
+import { ENTERPRISE_PROVIDER_ID, enterpriseModelsForProvider } from "../enterprise/models.js";
+import { qoderDecodeBody } from "../protocol/encoding.js";
 import { streamQoder } from "../protocol/stream.js";
 import { loadLiveFixture } from "./live-fixture.js";
 
@@ -170,9 +173,9 @@ describe("COSY organization headers", () => {
   });
 });
 
-// ── Enterprise model selection ─────────────────────────────────────────────
+// ── Enterprise model list ──────────────────────────────────────────────────
 
-describe("enterprise model selection", () => {
+describe("enterprise model list", () => {
   const cachePath = () => join(process.env.HOME as string, ".pi", "agent", "qoder-models-cache.json");
 
   function modelDef(id: string, name: string): QoderModelDef {
@@ -194,40 +197,41 @@ describe("enterprise model selection", () => {
   function seedModelCache(withOrg: boolean): void {
     clearQoderModelsMemCache();
     mkdirSync(join(process.env.HOME as string, ".pi", "agent"), { recursive: true });
-    const models = withOrg
-      ? [
-          modelDef("UltraOrg", "Ultra Org"),
-          modelDef("FastPersonal", "Fast Personal"),
-          modelDef("NoSource", "No Source"),
-        ]
-      : [modelDef("FastPersonal", "Fast Personal"), modelDef("NoSource", "No Source")];
+    const models = [modelDef("FastPersonal", "Fast Personal"), modelDef("NoSource", "No Source")];
     const configs: Record<string, Record<string, unknown>> = {
       FastPersonal: { key: "fast", display_name: "Fast Personal", source: "personal", enable: true },
       NoSource: { key: "nosrc", display_name: "No Source", enable: true },
     };
-    if (withOrg) {
-      // Cached shape of a real byok_enterprise entry, as updateQoderModelsCache
-      // stores it: mode-<hex> key, format and server_scene kept as served.
-      configs.UltraOrg = {
-        key: "mode-0123abcd",
-        display_name: "Ultra Org",
-        source: "organization",
-        enable: true,
-        format: "responses",
-        server_scene: "byok_enterprise",
-      };
-    }
-    writeFileSync(cachePath(), JSON.stringify({ updatedAt: Date.now(), models, configs }), "utf-8");
+    // Organization models live in the cache's enterprise section. With
+    // withOrg false the fields are omitted entirely, as a cache written
+    // before the split would look.
+    const enterprise = withOrg
+      ? {
+          enterpriseModels: [{ ...modelDef("UltraOrg", "Ultra Org"), provider: "qoder-enterprise" as const }],
+          enterpriseConfigs: {
+            // Cached shape of a real byok_enterprise entry, as
+            // updateQoderModelsCache stores it: mode-<hex> key, format and
+            // server_scene kept as served.
+            UltraOrg: {
+              key: "mode-0123abcd",
+              display_name: "Ultra Org",
+              source: "organization",
+              enable: true,
+              format: "responses",
+              server_scene: "byok_enterprise",
+            },
+          },
+        }
+      : {};
+    writeFileSync(cachePath(), JSON.stringify({ updatedAt: Date.now(), models, configs, ...enterprise }), "utf-8");
     clearQoderModelsMemCache();
   }
 
-  it("selects only source=organization models from the shared cache", () => {
+  it("reads organization models from the enterprise section only", () => {
     seedModelCache(true);
-    const selected = selectEnterpriseModels(
-      [modelDef("UltraOrg", "Ultra Org"), modelDef("FastPersonal", "Fast Personal"), modelDef("NoSource", "No Source")],
-      "global",
-    );
-    expect(selected.map((m) => m.id)).toEqual(["UltraOrg"]);
+    expect(getCachedEnterpriseModels("global").map((m) => m.id)).toEqual(["UltraOrg"]);
+    // The personal list never carries organization models.
+    expect(getCachedModels("global").map((m) => m.id)).toEqual(["FastPersonal", "NoSource"]);
   });
 
   it("lists the organization models as qoder-enterprise models", () => {
@@ -238,9 +242,11 @@ describe("enterprise model selection", () => {
     expect(models[0]?.baseUrl).toBe("https://api3.qoder.sh/");
   });
 
-  it("lists nothing when the cache has no organization models", () => {
+  it("lists nothing when the cache has no enterprise section", () => {
     seedModelCache(false);
+    expect(getCachedEnterpriseModels("global")).toEqual([]);
     expect(enterpriseModelsForProvider()).toEqual([]);
+    expect(getCachedModels("global").map((m) => m.id)).toEqual(["FastPersonal", "NoSource"]);
   });
 });
 
@@ -250,7 +256,8 @@ describe("enterprise model selection", () => {
 // source=organization entries in the top-level `byok_enterprise` array
 // (with an empty `byok_enterprise_multimodal` beside it), not in the chat
 // scene, which holds only personal system models. updateQoderModelsCache
-// must merge that array or qoder-enterprise lists 0 models.
+// must store that array (in the cache's enterprise section) or
+// qoder-enterprise lists 0 models.
 
 describe("enterprise catalog merge (byok_enterprise)", () => {
   const cachePath = () => join(process.env.HOME as string, ".pi", "agent", "qoder-models-cache.json");
@@ -301,7 +308,7 @@ describe("enterprise catalog merge (byok_enterprise)", () => {
     );
   }
 
-  it("merges byok_enterprise organization entries into the cache", async () => {
+  it("stores byok_enterprise organization entries in the enterprise section", async () => {
     stubModelList({
       chat: [personalEntry],
       byok_enterprise: [orgEntry, secondOrgEntry],
@@ -310,48 +317,85 @@ describe("enterprise catalog merge (byok_enterprise)", () => {
 
     await updateQoderModelsCache("jt-1", "u-1", "A", "a@b.c", "global");
 
-    const models = getCachedModels("global");
-    expect(models.map((m) => m.id)).toEqual(["FastPersonal", "UltraOrg", "SecondOrg"]);
+    // Personal list: chat entries only, no organization models.
+    expect(getCachedModels("global").map((m) => m.id)).toEqual(["FastPersonal"]);
+    const enterpriseModels = getCachedEnterpriseModels("global");
+    expect(enterpriseModels.map((m) => m.id)).toEqual(["UltraOrg", "SecondOrg"]);
     // Same per-entry handling as chat entries: reasoning and the largest
     // advertised context window carry over.
-    expect(models.find((m) => m.id === "UltraOrg")?.reasoning).toBe(true);
-    expect(models.find((m) => m.id === "UltraOrg")?.contextWindow).toBe(400_000);
-    // Stored as served, no invented fields.
+    expect(enterpriseModels.find((m) => m.id === "UltraOrg")?.reasoning).toBe(true);
+    expect(enterpriseModels.find((m) => m.id === "UltraOrg")?.contextWindow).toBe(400_000);
+    // Stored as served, no invented fields, each section separate.
     const cache = JSON.parse(readFileSync(cachePath(), "utf-8"));
-    expect(cache.configs.UltraOrg).toEqual(orgEntry);
-    expect(cache.configs.SecondOrg).toEqual(secondOrgEntry);
-    expect(getCachedModelConfig("UltraOrg", "global")).toMatchObject({
+    expect(cache.models.map((m: { id: string }) => m.id)).toEqual(["FastPersonal"]);
+    expect(cache.configs).toEqual({ FastPersonal: personalEntry });
+    expect(cache.enterpriseModels.map((m: { id: string }) => m.id)).toEqual(["UltraOrg", "SecondOrg"]);
+    expect(cache.enterpriseConfigs.UltraOrg).toEqual(orgEntry);
+    expect(cache.enterpriseConfigs.SecondOrg).toEqual(secondOrgEntry);
+    // Config lookup is section-scoped too.
+    expect(getCachedModelConfig("UltraOrg", "global")).toBeNull();
+    expect(getCachedEnterpriseModelConfig("UltraOrg", "global")).toMatchObject({
       key: "mode-0123abcd",
       source: "organization",
       format: "responses",
       server_scene: "byok_enterprise",
     });
-    expect(selectEnterpriseModels(models, "global").map((m) => m.id)).toEqual(["UltraOrg", "SecondOrg"]);
     expect(enterpriseModelsForProvider().map((m) => m.id)).toEqual(["UltraOrg", "SecondOrg"]);
   });
 
-  it("dedupes by model id with the chat entry winning", async () => {
+  it("keeps same-display-name personal and organization entries in their own sections", async () => {
+    // Measured on an organization account (2026-12-14): 10 of 15
+    // organization entries share a display name with a chat entry (Step-5,
+    // Qwen4-Max, GLM-5.4, DeepSeek-V4-Pro, ...). Merged into one map keyed
+    // by display id, the chat entry evicted the organization one and
+    // qoder-enterprise listed only the 5 unique names.
     stubModelList({
-      chat: [{ key: "shared", display_name: "Shared Model", source: "system", enable: true }],
+      chat: [
+        { key: "step5-personal", display_name: "Step-5", source: "system", enable: true },
+        { key: "qwen4-personal", display_name: "Qwen4-Max", source: "system", enable: true },
+        personalEntry,
+      ],
       byok_enterprise: [
         {
-          key: "mode-89abcdef",
-          display_name: "Shared Model",
+          key: "mode-step5org",
+          display_name: "Step-5",
           source: "organization",
           enable: true,
           format: "openai",
           server_scene: "byok_enterprise",
         },
+        {
+          key: "mode-qwen4org",
+          display_name: "Qwen4-Max",
+          source: "organization",
+          enable: true,
+          format: "responses",
+          server_scene: "byok_enterprise",
+        },
         orgEntry,
       ],
+      byok_enterprise_multimodal: [],
     });
 
     await updateQoderModelsCache("jt-1", "u-1", "A", "a@b.c", "global");
 
-    const models = getCachedModels("global");
-    expect(models.map((m) => m.id)).toEqual(["SharedModel", "UltraOrg"]);
-    expect(getCachedModelConfig("SharedModel", "global")).toMatchObject({ key: "shared", source: "system" });
-    expect(selectEnterpriseModels(models, "global").map((m) => m.id)).toEqual(["UltraOrg"]);
+    // Every organization entry is listed under qoder-enterprise, same-name
+    // ones included; the personal list keeps its own entries and no
+    // organization model.
+    expect(enterpriseModelsForProvider().map((m) => m.id)).toEqual(["Step-5", "Qwen4-Max", "UltraOrg"]);
+    expect(getCachedEnterpriseModels("global").map((m) => m.id)).toEqual(["Step-5", "Qwen4-Max", "UltraOrg"]);
+    expect(getCachedModels("global").map((m) => m.id)).toEqual(["Step-5", "Qwen4-Max", "FastPersonal"]);
+    // Same id, different upstream key per section.
+    expect(getCachedModelConfig("Step-5", "global")).toMatchObject({ key: "step5-personal", source: "system" });
+    expect(getCachedEnterpriseModelConfig("Step-5", "global")).toMatchObject({
+      key: "mode-step5org",
+      source: "organization",
+    });
+    expect(getCachedModelConfig("Qwen4-Max", "global")?.key).toBe("qwen4-personal");
+    expect(getCachedEnterpriseModelConfig("Qwen4-Max", "global")?.key).toBe("mode-qwen4org");
+    const cache = JSON.parse(readFileSync(cachePath(), "utf-8"));
+    expect(Object.keys(cache.configs)).toEqual(["Step-5", "Qwen4-Max", "FastPersonal"]);
+    expect(Object.keys(cache.enterpriseConfigs)).toEqual(["Step-5", "Qwen4-Max", "UltraOrg"]);
   });
 
   it("caches organization entries even when the chat scene is empty", async () => {
@@ -359,9 +403,59 @@ describe("enterprise catalog merge (byok_enterprise)", () => {
 
     await updateQoderModelsCache("jt-1", "u-1", "A", "a@b.c", "global");
 
-    const models = getCachedModels("global");
-    expect(models.map((m) => m.id)).toEqual(["UltraOrg"]);
-    expect(selectEnterpriseModels(models, "global").map((m) => m.id)).toEqual(["UltraOrg"]);
+    expect(getCachedModels("global")).toEqual([]);
+    expect(getCachedEnterpriseModels("global").map((m) => m.id)).toEqual(["UltraOrg"]);
+    expect(enterpriseModelsForProvider().map((m) => m.id)).toEqual(["UltraOrg"]);
+  });
+
+  it("reads a pre-split cache without an enterprise section as empty, hiding merged organization entries", () => {
+    // Cache shape written before the split: organization entries merged into
+    // the personal models/configs, no enterpriseModels/enterpriseConfigs.
+    writeFileSync(
+      cachePath(),
+      JSON.stringify({
+        updatedAt: Date.now(),
+        models: [
+          {
+            id: "FastPersonal",
+            name: "Fast Personal",
+            api: "qoder-api",
+            provider: "qoder",
+            baseUrl: "https://api3.qoder.sh/",
+            reasoning: false,
+            supportsEffort: false,
+            input: ["text"],
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: 200_000,
+            maxTokens: 131072,
+          },
+          {
+            id: "UltraOrg",
+            name: "Ultra Org",
+            api: "qoder-api",
+            provider: "qoder",
+            baseUrl: "https://api3.qoder.sh/",
+            reasoning: false,
+            supportsEffort: false,
+            input: ["text"],
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: 200_000,
+            maxTokens: 131072,
+          },
+        ],
+        configs: { FastPersonal: personalEntry, UltraOrg: orgEntry },
+      }),
+      "utf-8",
+    );
+    clearQoderModelsMemCache();
+
+    // Personal side parses as before, minus the merged organization entry;
+    // the missing enterprise section reads as empty until the next refresh.
+    expect(getCachedModels("global").map((m) => m.id)).toEqual(["FastPersonal"]);
+    expect(getCachedModelConfig("FastPersonal", "global")?.key).toBe("fast");
+    expect(getCachedEnterpriseModels("global")).toEqual([]);
+    expect(enterpriseModelsForProvider()).toEqual([]);
+    expect(getCachedEnterpriseModelConfig("UltraOrg", "global")).toBeNull();
   });
 });
 
@@ -378,7 +472,7 @@ describe("registerQoderEnterpriseProvider", () => {
       delete process.env[name];
     }
     clearQoderAuthMemCache();
-    // Reuse the seeded cache from the selection suite's shape.
+    // Split cache shape: personal section plus enterprise section.
     clearQoderModelsMemCache();
     mkdirSync(join(process.env.HOME as string, ".pi", "agent"), { recursive: true });
     writeFileSync(
@@ -386,19 +480,6 @@ describe("registerQoderEnterpriseProvider", () => {
       JSON.stringify({
         updatedAt: Date.now(),
         models: [
-          {
-            id: "UltraOrg",
-            name: "Ultra Org",
-            api: "qoder-api",
-            provider: "qoder",
-            baseUrl: "https://api3.qoder.sh/",
-            reasoning: false,
-            supportsEffort: false,
-            input: ["text"],
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            contextWindow: 200_000,
-            maxTokens: 131072,
-          },
           {
             id: "FastPersonal",
             name: "Fast Personal",
@@ -414,6 +495,24 @@ describe("registerQoderEnterpriseProvider", () => {
           },
         ],
         configs: {
+          FastPersonal: { key: "fast", display_name: "Fast Personal", source: "personal", enable: true },
+        },
+        enterpriseModels: [
+          {
+            id: "UltraOrg",
+            name: "Ultra Org",
+            api: "qoder-api",
+            provider: "qoder-enterprise",
+            baseUrl: "https://api3.qoder.sh/",
+            reasoning: false,
+            supportsEffort: false,
+            input: ["text"],
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: 200_000,
+            maxTokens: 131072,
+          },
+        ],
+        enterpriseConfigs: {
           UltraOrg: {
             key: "mode-0123abcd",
             display_name: "Ultra Org",
@@ -422,7 +521,6 @@ describe("registerQoderEnterpriseProvider", () => {
             format: "responses",
             server_scene: "byok_enterprise",
           },
-          FastPersonal: { key: "fast", display_name: "Fast Personal", source: "personal", enable: true },
         },
       }),
       "utf-8",
@@ -486,6 +584,8 @@ describe("enterprise chat carries the organization", () => {
   });
 
   function seedOrgCache(): void {
+    // Same display name in both sections: each provider must resolve its own
+    // upstream key (personal "shared-personal", organization "mode-shared").
     clearQoderModelsMemCache();
     mkdirSync(join(process.env.HOME as string, ".pi", "agent"), { recursive: true });
     writeFileSync(
@@ -494,21 +594,8 @@ describe("enterprise chat carries the organization", () => {
         updatedAt: Date.now(),
         models: [
           {
-            id: "UltraOrg",
-            name: "Ultra Org",
-            api: "qoder-api",
-            provider: "qoder",
-            baseUrl: "https://api3.qoder.sh/",
-            reasoning: false,
-            supportsEffort: false,
-            input: ["text"],
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            contextWindow: 200_000,
-            maxTokens: 131072,
-          },
-          {
-            id: "FastPersonal",
-            name: "Fast Personal",
+            id: "SharedModel",
+            name: "Shared Model",
             api: "qoder-api",
             provider: "qoder",
             baseUrl: "https://api3.qoder.sh/",
@@ -521,20 +608,44 @@ describe("enterprise chat carries the organization", () => {
           },
         ],
         configs: {
-          UltraOrg: {
-            key: "mode-0123abcd",
-            display_name: "Ultra Org",
+          SharedModel: { key: "shared-personal", display_name: "Shared Model", source: "system", enable: true },
+        },
+        enterpriseModels: [
+          {
+            id: "SharedModel",
+            name: "Shared Model",
+            api: "qoder-api",
+            provider: "qoder-enterprise",
+            baseUrl: "https://api3.qoder.sh/",
+            reasoning: false,
+            supportsEffort: false,
+            input: ["text"],
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: 200_000,
+            maxTokens: 131072,
+          },
+        ],
+        enterpriseConfigs: {
+          SharedModel: {
+            key: "mode-shared",
+            display_name: "Shared Model",
             source: "organization",
             enable: true,
-            format: "responses",
+            format: "openai",
             server_scene: "byok_enterprise",
           },
-          FastPersonal: { key: "fast", display_name: "Fast Personal", source: "personal", enable: true },
         },
       }),
       "utf-8",
     );
     clearQoderModelsMemCache();
+  }
+
+  function decodedModelKey(init: RequestInit | undefined): string {
+    const body = JSON.parse(qoderDecodeBody(Buffer.from(init?.body as Uint8Array))) as {
+      model_config: { key: string };
+    };
+    return body.model_config.key;
   }
 
   function makeContext(): Context {
@@ -550,7 +661,7 @@ describe("enterprise chat carries the organization", () => {
     return events;
   }
 
-  it("sends the organization pair on enterprise chat requests", async () => {
+  it("sends the organization pair and organization model key on enterprise chat requests", async () => {
     clearQoderAuthMemCache();
     seedOrgCache();
     saveCredentialsToAuthFile(ENTERPRISE_PROVIDER_ID, {
@@ -572,7 +683,7 @@ describe("enterprise chat carries the organization", () => {
       return new Response(SUCCESS_SSE, { status: 200, headers: { "content-type": "text/event-stream" } });
     }) as unknown as typeof fetch;
 
-    const model = { id: "UltraOrg", api: "qoder-api" as Api, provider: "qoder-enterprise" } as Model<Api>;
+    const model = { id: "SharedModel", api: "qoder-api" as Api, provider: "qoder-enterprise" } as Model<Api>;
     const events = await consume(streamQoder(model, makeContext(), { apiKey: "jt-ent" }));
     expect(events.find((e) => e.type === "done")).toBeDefined();
 
@@ -581,9 +692,10 @@ describe("enterprise chat carries the organization", () => {
     const headers = chat?.init?.headers as Record<string, string>;
     expect(headers["Cosy-Organization-Id"]).toBe("org-123");
     expect(headers["Cosy-Organization-Tags"]).toBe("Acme");
+    expect(decodedModelKey(chat?.init)).toBe("mode-shared");
   });
 
-  it("keeps the organization pair empty on personal chat requests", async () => {
+  it("keeps the organization pair empty and the personal model key on personal chat requests", async () => {
     clearQoderAuthMemCache();
     seedOrgCache();
     saveCredentialsToAuthFile("qoder", {
@@ -603,7 +715,7 @@ describe("enterprise chat carries the organization", () => {
       return new Response(SUCCESS_SSE, { status: 200, headers: { "content-type": "text/event-stream" } });
     }) as unknown as typeof fetch;
 
-    const model = { id: "FastPersonal", api: "qoder-api" as Api, provider: "qoder" } as Model<Api>;
+    const model = { id: "SharedModel", api: "qoder-api" as Api, provider: "qoder" } as Model<Api>;
     const events = await consume(streamQoder(model, makeContext(), { apiKey: "jt-personal" }));
     expect(events.find((e) => e.type === "done")).toBeDefined();
 
@@ -612,5 +724,6 @@ describe("enterprise chat carries the organization", () => {
     const headers = chat?.init?.headers as Record<string, string>;
     expect(headers["Cosy-Organization-Id"]).toBe("");
     expect(headers["Cosy-Organization-Tags"]).toBe("");
+    expect(decodedModelKey(chat?.init)).toBe("shared-personal");
   });
 });

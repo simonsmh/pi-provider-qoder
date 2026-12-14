@@ -68,7 +68,7 @@ export interface QoderModelDef {
   upstreamKey?: string;
   name: string;
   api: "qoder-api";
-  provider: "qoder" | "qoder-cn";
+  provider: "qoder" | "qoder-cn" | "qoder-enterprise";
   baseUrl: string;
   reasoning: boolean;
   supportsEffort: boolean;
@@ -98,6 +98,18 @@ interface ParsedModelCache {
   updatedAt?: number;
   models?: QoderModelDef[];
   configs?: Record<string, QoderModelEntry>;
+  /**
+   * Organization models live in their own section of the same per-mode cache
+   * file. A personal entry and an organization entry routinely share a
+   * display name (hence the same pi-visible id), and the provider id is what
+   * tells them apart in pi — so one shared models/configs map keyed by that
+   * id cannot hold both. Separate sections keep both, preserve the personal
+   * cache shape and ids exactly, and keep organization models out of the
+   * personal providers' lists. Caches written before these fields existed
+   * simply have no enterprise section, which reads as empty.
+   */
+  enterpriseModels?: QoderModelDef[];
+  enterpriseConfigs?: Record<string, QoderModelEntry>;
 }
 
 /** In-memory cache keyed by absolute cache path (HOME-safe across tests). */
@@ -594,17 +606,107 @@ export function buildThinkingConfig(entry: QoderModelEntry): QoderThinkingConfig
   };
 }
 
+/**
+ * Build the cached model defs + configs for one catalog section (personal or
+ * enterprise). Entries are deduped by the pi-visible model id (display_name,
+ * whitespace stripped) within the section, first entry wins; the same id may
+ * exist once in each section, which is exactly the personal/organization
+ * name collision this split exists for.
+ */
+function buildCachedModels(
+  entries: QoderModelEntry[],
+  provider: QoderModelDef["provider"],
+  mode: QoderMode,
+): { models: QoderModelDef[]; configs: Record<string, QoderModelEntry> } {
+  const models: QoderModelDef[] = [];
+  const configs: Record<string, QoderModelEntry> = {};
+  const seenModelIds = new Set<string>();
+
+  for (const entry of entries) {
+    const key = entry.key;
+    // Keep plan-disabled models listed so a configured model still resolves
+    // and the request surfaces Qoder's quota error (403 code 112) instead of
+    // "model not found". `auto` stays hidden unless the server enables it.
+    if (!key || !entry.display_name || (!entry.enable && key === "auto")) continue;
+
+    const display = entry.display_name;
+    // Prefer the largest selectable context option the catalog advertises
+    // (e.g. 1M when 200K/400K/1M are offered). If none is advertised, use
+    // DEFAULT_CONTEXT_WINDOW rather than the stale 180K `max_input_tokens`
+    // floor. Do not seed from DEFAULT_CONTEXT_WINDOW before scanning
+    // context_config: that would inflate models that only advertise 200K.
+    const ctxLen = contextWindowFromCatalog(entry);
+    const isVL = !!entry.is_vl;
+    const isReasoning = !!entry.is_reasoning || !!entry.thinking_config;
+    const supportsEffort = !!entry.thinking_config?.enabled?.efforts;
+    const thinkingLevelMap = buildThinkingLevelMap(entry);
+    const thinking = buildThinkingConfig(entry);
+    // Both regions expose display_name (whitespace-stripped) as the sole
+    // pi-visible id. The config stores the upstream key under that id for
+    // request-time use.
+    const modelInfo = { id: toQoderModelId(display), name: display };
+
+    if (seenModelIds.has(modelInfo.id)) continue;
+    seenModelIds.add(modelInfo.id);
+
+    configs[modelInfo.id] = entry;
+
+    models.push({
+      id: modelInfo.id,
+      name: modelInfo.name,
+      api: "qoder-api",
+      provider,
+      baseUrl: getQoderBaseUrl(mode),
+      reasoning: isReasoning,
+      supportsEffort,
+      thinkingLevelMap,
+      thinking,
+      input: isVL ? ["text", "image"] : ["text"],
+      cost: ZERO_COST,
+      contextWindow: ctxLen,
+      maxTokens: MAX_OUTPUT_TOKENS,
+    });
+  }
+
+  return { models, configs };
+}
+
+/**
+ * Re-derive pi-visible ids/names for cached defs. Older caches keyed models
+ * by upstream raw key; the config's display_name (or, for personal models,
+ * the static seed with that upstream key) recovers the display id.
+ */
+function normalizeCachedModels(
+  models: QoderModelDef[],
+  configs: Record<string, QoderModelEntry> | undefined,
+  mode: QoderMode,
+  useStaticModels: boolean,
+): QoderModelDef[] {
+  return models.map((model: QoderModelDef) => {
+    const config = configs?.[model.id] as QoderModelEntry | undefined;
+    const display = config?.display_name;
+    const staticModel = useStaticModels
+      ? (mode === "cn" ? staticCnModels : staticModels).find((seed) => seed.upstreamKey === model.id)
+      : undefined;
+    if (display) return { ...model, id: toQoderModelId(display), name: display };
+    if (staticModel) return { ...model, id: staticModel.id, name: staticModel.name };
+    return model.name ? { ...model, id: toQoderModelId(model.name) } : model;
+  });
+}
+
+/**
+ * The personal providers' model list. Organization models never appear here:
+ * they are cached in the enterprise section, and any organization entry a
+ * pre-split cache merged into the personal section is filtered out, so the
+ * personal list is the same whether or not the enterprise provider is on.
+ */
 export function getCachedModels(mode: QoderMode): QoderModelDef[] {
   const data = readParsedModelCache(mode);
   if (data && Array.isArray(data.models)) {
-    const models = data.models.map((model: QoderModelDef) => {
-      const config = data.configs?.[model.id] as QoderModelEntry | undefined;
-      const display = config?.display_name;
-      const staticModel = (mode === "cn" ? staticCnModels : staticModels).find((seed) => seed.upstreamKey === model.id);
-      if (display) return { ...model, id: toQoderModelId(display), name: display };
-      if (staticModel) return { ...model, id: staticModel.id, name: staticModel.name };
-      return model.name ? { ...model, id: toQoderModelId(model.name) } : model;
-    });
+    const personal = data.models.filter((model) => data.configs?.[model.id]?.source !== "organization");
+    const models = normalizeCachedModels(personal, data.configs, mode, true).filter(
+      (model) => data.configs?.[model.id]?.source !== "organization",
+    );
     // Older releases injected `auto` without a corresponding service config.
     // Keep an explicitly enabled service model, but drop the legacy fallback.
     // Configs are keyed by display id (`Auto`) since 9d88e99; older caches
@@ -617,22 +719,55 @@ export function getCachedModels(mode: QoderMode): QoderModelDef[] {
   return mode === "cn" ? staticCnModels : staticModels;
 }
 
+/**
+ * The enterprise provider's model list: the cache's enterprise section.
+ * A cache without that section (written before the split, or never refreshed
+ * on an organization account) reads as empty rather than failing.
+ */
+export function getCachedEnterpriseModels(mode: QoderMode): QoderModelDef[] {
+  const data = readParsedModelCache(mode);
+  if (!data || !Array.isArray(data.enterpriseModels)) return [];
+  const seenModelIds = new Set<string>();
+  return normalizeCachedModels(data.enterpriseModels, data.enterpriseConfigs, mode, false).filter((model) => {
+    if (data.enterpriseConfigs?.[model.id]?.source !== "organization") return false;
+    if (seenModelIds.has(model.id)) return false;
+    seenModelIds.add(model.id);
+    return true;
+  });
+}
+
+function findCachedModelConfig(
+  configs: Record<string, QoderModelEntry> | undefined,
+  modelId: string,
+  accept: (entry: QoderModelEntry) => boolean,
+): QoderModelEntry | null {
+  if (!configs || typeof configs !== "object") return null;
+  const direct = configs[modelId] as QoderModelEntry | undefined;
+  if (direct && accept(direct) && toQoderModelId(direct.display_name) === modelId) {
+    return withMaxContextAsDefault(direct);
+  }
+
+  // Read old cache shapes without preserving their raw-key aliases.
+  const legacyEntry = Object.values(configs).find(
+    (entry) =>
+      entry &&
+      typeof entry === "object" &&
+      accept(entry as QoderModelEntry) &&
+      toQoderModelId((entry as QoderModelEntry).display_name) === modelId,
+  ) as QoderModelEntry | undefined;
+  if (legacyEntry) {
+    return withMaxContextAsDefault(legacyEntry);
+  }
+
+  return null;
+}
+
+/** Personal model config. Organization entries are never served here. */
 export function getCachedModelConfig(modelId: string, mode: QoderMode): QoderModelEntry | null {
   const data = readParsedModelCache(mode);
   if (data) {
-    const direct = data.configs?.[modelId] as QoderModelEntry | undefined;
-    if (direct && toQoderModelId(direct.display_name) === modelId) {
-      return withMaxContextAsDefault(direct);
-    }
-
-    // Read old cache shapes without preserving their raw-key aliases.
-    const legacyEntry = Object.values(data.configs || {}).find(
-      (entry) =>
-        entry && typeof entry === "object" && toQoderModelId((entry as QoderModelEntry).display_name) === modelId,
-    ) as QoderModelEntry | undefined;
-    if (legacyEntry) {
-      return withMaxContextAsDefault(legacyEntry);
-    }
+    const config = findCachedModelConfig(data.configs, modelId, (entry) => entry.source !== "organization");
+    if (config) return config;
   }
 
   const staticModel = (mode === "cn" ? staticCnModels : staticModels).find((model) => model.id === modelId);
@@ -645,6 +780,17 @@ export function getCachedModelConfig(modelId: string, mode: QoderMode): QoderMod
   }
 
   return null;
+}
+
+/**
+ * Organization model config, from the enterprise section only. This is what
+ * lets a same-display-name organization entry resolve to its own upstream
+ * key instead of the personal entry's.
+ */
+export function getCachedEnterpriseModelConfig(modelId: string, mode: QoderMode): QoderModelEntry | null {
+  const data = readParsedModelCache(mode);
+  if (!data) return null;
+  return findCachedModelConfig(data.enterpriseConfigs, modelId, (entry) => entry.source === "organization");
 }
 
 /** Resolve contextWindow from a catalog entry. Exported for tests. */
@@ -734,74 +880,37 @@ export async function updateQoderModelsCache(
     // Organization models are not in the chat/assistant scenes: /model/list
     // returns them in the top-level `byok_enterprise` array (measured on an
     // organization account, 2026-12-14), alongside an empty
-    // `byok_enterprise_multimodal`. Merge them into the same cache with the
-    // exact same per-entry handling, keeping each entry as served
+    // `byok_enterprise_multimodal`. Each entry is kept as served
     // (`source: "organization"`, `format`, `server_scene: "byok_enterprise"`,
-    // `mode-<hex>` keys) so selectEnterpriseModels can find them.
-    const enterpriseModels = Array.isArray(resData.byok_enterprise) ? resData.byok_enterprise : [];
-    if (chatModels.length === 0 && enterpriseModels.length === 0) return;
+    // `mode-<hex>` keys).
+    const byokEnterpriseModels = Array.isArray(resData.byok_enterprise) ? resData.byok_enterprise : [];
+    if (chatModels.length === 0 && byokEnterpriseModels.length === 0) return;
 
-    const newModels: QoderModelDef[] = [];
-    const configs: Record<string, QoderModelEntry> = {};
-    const seenModelIds = new Set<string>();
+    // Partition by source into the cache's two sections (see ParsedModelCache
+    // for why they cannot share one map): personal entries from the chat
+    // scene, organization entries wherever the catalog lists them. A
+    // same-display-name pair therefore survives in both sections instead of
+    // the chat entry evicting the organization one, and organization models
+    // stay out of the personal providers' lists.
+    const personal = buildCachedModels(
+      chatModels.filter((entry) => entry.source !== "organization"),
+      getQoderRegionConfig(mode).providerID,
+      mode,
+    );
+    const enterprise = buildCachedModels(
+      [...chatModels, ...byokEnterpriseModels].filter((entry) => entry.source === "organization"),
+      "qoder-enterprise",
+      mode,
+    );
 
-    // Chat first, then byok_enterprise. Dedupe by the pi-visible model id
-    // (display_name, whitespace stripped), first entry wins: configs are
-    // keyed by that id, so two entries sharing it cannot both be kept, and
-    // a chat entry keeps priority over the same model listed again under
-    // byok_enterprise.
-    for (const entry of [...chatModels, ...enterpriseModels]) {
-      const key = entry.key;
-      // Keep plan-disabled models listed so a configured model still resolves
-      // and the request surfaces Qoder's quota error (403 code 112) instead of
-      // "model not found". `auto` stays hidden unless the server enables it.
-      if (!key || !entry.display_name || (!entry.enable && key === "auto")) continue;
+    if (personal.models.length === 0 && enterprise.models.length === 0) return;
 
-      const display = entry.display_name;
-      // Prefer the largest selectable context option the catalog advertises
-      // (e.g. 1M when 200K/400K/1M are offered). If none is advertised, use
-      // DEFAULT_CONTEXT_WINDOW rather than the stale 180K `max_input_tokens`
-      // floor. Do not seed from DEFAULT_CONTEXT_WINDOW before scanning
-      // context_config: that would inflate models that only advertise 200K.
-      const ctxLen = contextWindowFromCatalog(entry);
-      const isVL = !!entry.is_vl;
-      const isReasoning = !!entry.is_reasoning || !!entry.thinking_config;
-      const supportsEffort = !!entry.thinking_config?.enabled?.efforts;
-      const thinkingLevelMap = buildThinkingLevelMap(entry);
-      const thinking = buildThinkingConfig(entry);
-      // Both regions expose display_name (whitespace-stripped) as the sole
-      // pi-visible id. The config stores the upstream key under that id for
-      // request-time use.
-      const modelInfo = { id: toQoderModelId(display), name: display };
-
-      if (seenModelIds.has(modelInfo.id)) continue;
-      seenModelIds.add(modelInfo.id);
-
-      configs[modelInfo.id] = entry;
-
-      newModels.push({
-        id: modelInfo.id,
-        name: modelInfo.name,
-        api: "qoder-api",
-        provider: getQoderRegionConfig(mode).providerID,
-        baseUrl: getQoderBaseUrl(mode),
-        reasoning: isReasoning,
-        supportsEffort,
-        thinkingLevelMap,
-        thinking,
-        input: isVL ? ["text", "image"] : ["text"],
-        cost: ZERO_COST,
-        contextWindow: ctxLen,
-        maxTokens: MAX_OUTPUT_TOKENS,
-      });
-    }
-
-    if (newModels.length === 0) return;
-
-    const cacheData = {
+    const cacheData: ParsedModelCache = {
       updatedAt: Date.now(),
-      models: newModels,
-      configs,
+      models: personal.models,
+      configs: personal.configs,
+      enterpriseModels: enterprise.models,
+      enterpriseConfigs: enterprise.configs,
     };
 
     writeParsedModelCache(mode, cacheData);
