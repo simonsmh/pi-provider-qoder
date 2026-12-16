@@ -144,17 +144,23 @@ describe("daily chat limit recovery", () => {
     expect(getCachedChatBaseUrl("global")).toBe("https://api2.qoder.sh/");
   });
 
-  it("surfaces the rejection when no other node is available", async () => {
+  it.each(["HTTP", "SSE"])("explains the daily Chat limit on %s when no other node is available", async (transport) => {
     globalThis.fetch = vi.fn(async (input: string | URL | Request) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.includes("/service/region/endpoints")) return new Response("no", { status: 500 });
-      return new Response(DAILY_LIMIT_SSE, { status: 200 });
+      return transport === "HTTP"
+        ? new Response(JSON.stringify({ code: 110, message: "Billing daily count exceeded" }), { status: 403 })
+        : new Response(DAILY_LIMIT_SSE);
     }) as unknown as typeof fetch;
 
     const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
 
     const error = events.find((ev) => ev.type === "error");
-    expect(error).toBeDefined();
-    expect(JSON.stringify(error)).toContain("110");
+    expect(error).toMatchObject({
+      error: {
+        errorMessage:
+          "Upstream status 403: Qoder daily Chat limit reached (code 110). Try again after the daily reset.",
+      },
+    });
   });
 });
