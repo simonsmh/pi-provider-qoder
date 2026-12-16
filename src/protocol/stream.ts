@@ -91,6 +91,7 @@ const QODER_CLI_CHAT_HEADERS = {
  * by re-sending to the same one.
  */
 const DAILY_CHAT_LIMIT_CODE = "110";
+const DAILY_CHAT_LIMIT_DETAIL = `Qoder daily Chat limit reached (code ${DAILY_CHAT_LIMIT_CODE}). Try again after the daily reset.`;
 const MAX_CHAT_ENDPOINT_SWITCHES = 3;
 
 /** A "daily chat limit" rejection from one Qoder chat node. */
@@ -171,8 +172,13 @@ function responseDetail(status: number, body: unknown): string {
   if (/context_length_exceeded|maximum context length|prompt (?:is )?too long|exceeds the context window/i.test(text)) {
     return "prompt is too long";
   }
-  if (status === 429)
-    return /insufficient_quota|quota exceeded|billing|out of budget/i.test(text) ? "quota exceeded" : "rate limit";
+  if (
+    ((status === 403 || status === 429) && /\b(?:insufficient_quota|quota exceeded|out of budget)\b/i.test(text)) ||
+    (status === 429 && /billing/i.test(text))
+  ) {
+    return "Qoder quota exceeded. Check account Credits with omp usage or /qoder-usage.";
+  }
+  if (status === 429) return "rate limit";
   if (status >= 500) return "server error";
   return "request rejected";
 }
@@ -953,9 +959,7 @@ export function streamQoder(
             void response.body?.cancel().catch(() => {});
           }
           if (isDailyChatLimitRejection(errText)) {
-            throw new QoderDailyChatLimitError(
-              `Upstream status ${response.status}: Billing daily count exceeded (code 110)`,
-            );
+            throw new QoderDailyChatLimitError(`Upstream status ${response.status}: ${DAILY_CHAT_LIMIT_DETAIL}`);
           }
           throw new QoderHttpError(response.status, responseDetail(response.status, errText), hint);
         }
@@ -1030,7 +1034,7 @@ export function streamQoder(
                     }
                     if (isDailyChatLimitRejection(envelope.body)) {
                       throw new QoderDailyChatLimitError(
-                        `Upstream status ${status}: Billing daily count exceeded (code 110)`,
+                        `Upstream status ${status}: ${DAILY_CHAT_LIMIT_DETAIL}`,
                         sawModelOutput,
                       );
                     }

@@ -749,12 +749,29 @@ describe("streamQoder HTTP retry and timeout", () => {
     expect(isRetryableAssistantError(errorOf(events))).toBe(true);
   });
 
-  it("does not retry a permanent quota denial returned as HTTP 429", async () => {
-    globalThis.fetch = vi.fn(async () => new Response('{"error":{"code":"insufficient_quota"}}', { status: 429 }));
+  it.each([
+    { status: 403, transport: "HTTP" },
+    { status: 403, transport: "SSE" },
+    { status: 429, transport: "HTTP" },
+  ])("reports a quota denial without retrying on $transport $status", async ({ status, transport }) => {
+    const body = '{"error":{"code":"insufficient_quota"}}';
+    globalThis.fetch = vi.fn(async () =>
+      transport === "SSE" ? new Response(envelope(body, status, "Forbidden")) : new Response(body, { status }),
+    );
     const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
     expect(globalThis.fetch).toHaveBeenCalledOnce();
-    expect(errorOf(events).errorMessage).toMatch(/quota exceeded/i);
-    expect(isRetryableAssistantError(errorOf(events))).toBe(false);
+    const message = errorOf(events);
+    expect(message.errorMessage).toBe(
+      `Upstream status ${status}: Qoder quota exceeded. Check account Credits with omp usage or /qoder-usage.`,
+    );
+    expect(isRetryableAssistantError(message)).toBe(false);
+  });
+
+  it("does not mistake a billing access denial for exhausted quota", async () => {
+    globalThis.fetch = vi.fn(async () => new Response('{"message":"Billing access denied"}', { status: 403 }));
+    const events = await consume(streamQoder(makeModel(), makeContext(), { apiKey: "fake" }));
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(errorOf(events).errorMessage).toBe("Upstream status 403: request rejected");
   });
 
   it("preserves the HTTP retry hint when the error body stalls", async () => {
