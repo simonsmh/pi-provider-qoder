@@ -28,7 +28,7 @@ import { getGatewayCosyVersion } from "../cosy-version.js";
 import { applyQoderCredits } from "../credits.js";
 import { rememberChatBaseUrl, rotateChatEndpoint } from "../endpoints.js";
 import { ENTERPRISE_PROVIDER_ID } from "../enterprise/models.js";
-import { getQoderChatBaseUrl, getQoderChatURL, getQoderRegionConfig } from "../region.js";
+import { getQoderChatBaseUrl, getQoderChatURL, getQoderRegionConfig, type QoderMode } from "../region.js";
 import { qoderEncodeBody } from "./encoding.js";
 import { QUEUE_MAX_WAIT_MS, waitForQueueSlot } from "./queue.js";
 import { SseLineDecoder } from "./sse.js";
@@ -92,6 +92,16 @@ const QODER_CLI_CHAT_HEADERS = {
  */
 const DAILY_CHAT_LIMIT_CODE = "110";
 const DAILY_CHAT_LIMIT_DETAIL = `Qoder daily Chat limit reached (code ${DAILY_CHAT_LIMIT_CODE}). Try again after the daily reset.`;
+/**
+ * The account-wide credit/package limit. Unlike code 110 it is not per-node,
+ * so switching chat nodes cannot recover it: the account has exhausted its
+ * plan credits and needs an upgrade or top-up.
+ */
+const CREDIT_LIMIT_CODE = "112";
+function creditLimitDetail(mode: QoderMode): string {
+  const pricingUrl = `${getQoderRegionConfig(mode).manageUrl}/pricing`;
+  return `Qoder credit quota exceeded (code ${CREDIT_LIMIT_CODE}). Upgrade your plan at ${pricingUrl}.`;
+}
 const MAX_CHAT_ENDPOINT_SWITCHES = 3;
 
 /** A "daily chat limit" rejection from one Qoder chat node. */
@@ -165,9 +175,10 @@ function parseRetryAfter(value?: string | null): number | undefined {
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
 }
 
-function responseDetail(status: number, body: unknown): string {
+function responseDetail(status: number, body: unknown, mode: QoderMode): string {
   const text = typeof body === "string" ? body : (JSON.stringify(body) ?? "");
   if ((status === 401 || status === 403) && isLapsedAuthError(text)) return "Login expired (code 105)";
+  if ((status === 403 || status === 429) && isCreditLimitRejection(text)) return creditLimitDetail(mode);
   if (/session blocked/i.test(text)) return "Session blocked";
   if (/context_length_exceeded|maximum context length|prompt (?:is )?too long|exceeds the context window/i.test(text)) {
     return "prompt is too long";
@@ -193,6 +204,21 @@ export function isDailyChatLimitRejection(body: unknown): boolean {
   if (!root) return false;
   const code = root.code;
   return code === DAILY_CHAT_LIMIT_CODE || code === Number(DAILY_CHAT_LIMIT_CODE);
+}
+
+/**
+ * Recognize Qoder's account-wide credit-limit rejection (code 112). The
+ * gateway reports it as `{"code":"112","message":"{\"pricingUrl\":\"...\"}"}`
+ * (numeric `112` also appears in some builds), either as a plain HTTP error
+ * or inside the SSE envelope body. Match on `code` rather than `pricingUrl`,
+ * since other rejections (such as code 114, `freeTrialAccountsExceeded`) also
+ * carry `pricingUrl`.
+ */
+export function isCreditLimitRejection(body: unknown): boolean {
+  const root = parseJsonObject(body);
+  if (!root) return false;
+  const code = root.code;
+  return code === CREDIT_LIMIT_CODE || code === Number(CREDIT_LIMIT_CODE);
 }
 
 /**
@@ -961,7 +987,7 @@ export function streamQoder(
           if (isDailyChatLimitRejection(errText)) {
             throw new QoderDailyChatLimitError(`Upstream status ${response.status}: ${DAILY_CHAT_LIMIT_DETAIL}`);
           }
-          throw new QoderHttpError(response.status, responseDetail(response.status, errText), hint);
+          throw new QoderHttpError(response.status, responseDetail(response.status, errText, providerMode), hint);
         }
 
         const reader = response.body
@@ -1044,7 +1070,7 @@ export function streamQoder(
                     const hint = parseRetryAfter(
                       typeof value === "string" ? value : response.headers?.get("retry-after"),
                     );
-                    throw new QoderHttpError(status, responseDetail(status, envelope.body), hint);
+                    throw new QoderHttpError(status, responseDetail(status, envelope.body, providerMode), hint);
                   }
                 }
 
