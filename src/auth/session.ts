@@ -57,7 +57,7 @@ export interface QoderSession extends OAuthCredentials {
    */
   organizationId?: string;
   organizationName?: string;
-  /** True when the device token itself is the chat token (Qoder CN). */
+  /** True when the device token itself is the chat token. */
   deviceChat?: boolean;
   /**
    * Internal: a pre-unification device login (`refresh|user|machine`),
@@ -231,8 +231,9 @@ export async function refreshDeviceTokenPair(
 
 /**
  * Trade a device token for a job token (`POST /api/v1/me/jobToken`).
- * Returns null when Qoder refuses the trade (4xx): on a `deviceChat` site
- * that refusal is the CLI's own behaviour, not an error.
+ * Returns null when Qoder refuses the trade (4xx): both sites' device tokens
+ * are valid chat tokens, so refusal falls back to `deviceChat` rather than
+ * failing login.
  */
 export async function tradeDeviceTokenForJobToken(
   deviceToken: string,
@@ -303,9 +304,9 @@ async function refreshSessionInner(
   const spentRefresh = session.refresh;
 
   // A pre-unification device login upgrades to a job token on its first
-  // refresh: trade the device token, and only keep chatting on it when
-  // Qoder refuses the trade (the CN behaviour). A trade hiccup (5xx /
-  // network) falls through to the device refresh below.
+  // refresh: trade the device token, and keep chatting on it when Qoder
+  // refuses the trade. A trade hiccup (5xx / network) falls through to the
+  // device refresh below.
   if (session.legacyDevice && session.deviceToken) {
     try {
       const job = await tradeDeviceTokenForJobToken(session.deviceToken, mode, signal);
