@@ -1,13 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseDeviceTokenExpiry, parseJobTokenExpiry } from "../auth/expiry.js";
+import { clearQoderAuthMemCache, getCachedCredentials } from "../auth/oauth.js";
 import {
-  clearQoderSessionCaches,
   isLapsedAuthError,
   normalizeSession,
   type QoderSession,
+  refreshDeviceToken,
   refreshSession,
   SignInGone,
 } from "../auth/session.js";
+import { fetchQoderUsageForMode } from "../auth/usage.js";
 
 function jobSession(overrides: Partial<QoderSession> = {}): QoderSession {
   return {
@@ -27,14 +29,14 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 beforeEach(() => {
-  clearQoderSessionCaches();
+  clearQoderAuthMemCache();
 });
 
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
-  clearQoderSessionCaches();
+  clearQoderAuthMemCache();
 });
 
 // ── Expiry parsing ───────────────────────────────────────────────────────
@@ -269,5 +271,234 @@ describe("refreshSession", () => {
     const second = await refreshSession(jobSession(), "global");
     expect(second.access).toBe("jt-new");
     expect(calls).toBe(1);
+  });
+});
+
+// ── Usage device-token rotation ──────────────────────────────────────────
+
+describe("usage device-token rotation", () => {
+  const quotaPayload = { userQuota: { total: 100, used: 10, remaining: 90, unit: "credits" } };
+
+  it("syncs access, refresh, and expires in auth.json when rotating a deviceChat session", async () => {
+    const fetchMock = vi.fn(async (url: unknown, init?: { headers?: Record<string, string> }) => {
+      const u = String(url);
+      if (u.endsWith("/api/v2/quota/usage")) {
+        const auth = init?.headers?.Authorization;
+        if (auth === "Bearer dt-old") return jsonResponse({ message: "expired" }, 401);
+        if (auth === "Bearer dt-new") return jsonResponse(quotaPayload);
+      }
+      if (u.endsWith("/api/v1/deviceToken/refresh")) {
+        return jsonResponse({ token: "dt-new", refresh_token: "drt-new", expires_in: 7200 });
+      }
+      throw new Error(`unexpected fetch ${u}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const oldExpires = Date.now() - 1000;
+    const session = jobSession({
+      access: "dt-old",
+      refresh: "drt-old",
+      expires: oldExpires,
+      deviceToken: "dt-old",
+      deviceRefresh: "drt-old",
+      deviceChat: true,
+    });
+
+    const usage = await fetchQoderUsageForMode(session, "global");
+    expect(usage.summary).toBe("90.00 credits remaining");
+
+    const persisted = getCachedCredentials("", "qoder");
+    expect(persisted).toMatchObject({
+      access: "dt-new",
+      refresh: "drt-new",
+      deviceToken: "dt-new",
+      deviceRefresh: "drt-new",
+      deviceChat: true,
+    });
+    expect(persisted?.expires).toBeGreaterThan(oldExpires);
+  });
+
+  it("shares one in-flight renewal between usage and chat for a deviceChat session", async () => {
+    let refreshCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: unknown, init?: { headers?: Record<string, string> }) => {
+        const u = String(url);
+        if (u.endsWith("/api/v2/quota/usage")) {
+          return init?.headers?.Authorization === "Bearer dt-new"
+            ? jsonResponse(quotaPayload)
+            : jsonResponse({ message: "expired" }, 401);
+        }
+        if (u.endsWith("/api/v1/deviceToken/refresh")) {
+          refreshCalls++;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return jsonResponse({ token: "dt-new", refresh_token: "drt-new", expires_in: 3600 });
+        }
+        throw new Error(`unexpected fetch ${u}`);
+      }),
+    );
+
+    const session = jobSession({
+      access: "dt-old",
+      refresh: "drt-old",
+      deviceToken: "dt-old",
+      deviceRefresh: "drt-old",
+      deviceChat: true,
+    });
+
+    const [usage, chatRenewed] = await Promise.all([
+      fetchQoderUsageForMode(session, "global"),
+      refreshSession(session, "global"),
+    ]);
+
+    expect(usage.summary).toBe("90.00 credits remaining");
+    expect(chatRenewed.access).toBe("dt-new");
+    expect(chatRenewed.refresh).toBe("drt-new");
+    expect(refreshCalls).toBe(1);
+
+    // A later chat refresh with the already-spent token reuses the renewal instead of double-spending.
+    const followUp = await refreshSession(session, "global");
+    expect(followUp.access).toBe("dt-new");
+    expect(refreshCalls).toBe(1);
+  });
+
+  it("throws SignInGone when a deviceChat device refresh is refused", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ message: "expired" }, 401)),
+    );
+
+    const session = jobSession({
+      access: "dt-old",
+      refresh: "drt-old",
+      deviceToken: "dt-old",
+      deviceRefresh: "drt-old",
+      deviceChat: true,
+    });
+
+    await expect(fetchQoderUsageForMode(session, "global")).rejects.toBeInstanceOf(SignInGone);
+  });
+
+  it("rotates only deviceToken/deviceRefresh behind a single-flight lock for job-token sessions", async () => {
+    let refreshCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: unknown, init?: { headers?: Record<string, string> }) => {
+        const u = String(url);
+        if (u.endsWith("/api/v2/quota/usage")) {
+          return init?.headers?.Authorization === "Bearer dt-new"
+            ? jsonResponse(quotaPayload)
+            : jsonResponse({ message: "expired" }, 401);
+        }
+        if (u.endsWith("/api/v1/deviceToken/refresh")) {
+          refreshCalls++;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return jsonResponse({ token: "dt-new", refresh_token: "drt-new", expires_in: 3600 });
+        }
+        throw new Error(`unexpected fetch ${u}`);
+      }),
+    );
+
+    const session = jobSession({
+      access: "jt-live",
+      refresh: "jrt-live",
+      deviceToken: "dt-old",
+      deviceRefresh: "drt-old",
+    });
+
+    const [a, b] = await Promise.all([
+      fetchQoderUsageForMode(session, "global"),
+      fetchQoderUsageForMode(session, "global"),
+    ]);
+
+    expect(a.summary).toBe("90.00 credits remaining");
+    expect(b.summary).toBe("90.00 credits remaining");
+    expect(refreshCalls).toBe(1);
+
+    const persisted = getCachedCredentials("", "qoder");
+    expect(persisted).toMatchObject({
+      access: "jt-live",
+      refresh: "jrt-live",
+      deviceToken: "dt-new",
+      deviceRefresh: "drt-new",
+    });
+
+    // Follow-up caller with a newer job token and stale deviceRefresh follows spent cache without clobbering access.
+    const newerJob = jobSession({
+      access: "jt-newer",
+      refresh: "jrt-newer",
+      deviceToken: "dt-old",
+      deviceRefresh: "drt-old",
+    });
+    const reused = await refreshDeviceToken(newerJob, "global");
+    expect(reused.access).toBe("jt-newer");
+    expect(reused.refresh).toBe("jrt-newer");
+    expect(reused.deviceToken).toBe("dt-new");
+    expect(reused.deviceRefresh).toBe("drt-new");
+    expect(refreshCalls).toBe(1);
+  });
+
+  it("keeps the account-page refusal error for job-token sessions when device refresh is refused", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ message: "expired" }, 401)),
+    );
+
+    const session = jobSession({
+      access: "jt-live",
+      refresh: "jrt-live",
+      deviceToken: "dt-old",
+      deviceRefresh: "drt-old",
+    });
+
+    const err = await fetchQoderUsageForMode(session, "global").catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(SignInGone);
+    expect(err).toMatchObject({ refused: true });
+    expect((err as Error).message).toContain("chat still works");
+  });
+
+  it("lets an aborted usage caller stop waiting without cancelling the shared renewal", async () => {
+    let releaseRefresh!: () => void;
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let refreshCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: unknown, init?: { headers?: Record<string, string> }) => {
+        const u = String(url);
+        if (u.endsWith("/api/v2/quota/usage")) {
+          return init?.headers?.Authorization === "Bearer dt-new"
+            ? jsonResponse(quotaPayload)
+            : jsonResponse({ message: "expired" }, 401);
+        }
+        if (u.endsWith("/api/v1/deviceToken/refresh")) {
+          refreshCalls++;
+          await refreshGate;
+          return jsonResponse({ token: "dt-new", refresh_token: "drt-new", expires_in: 3600 });
+        }
+        throw new Error(`unexpected fetch ${u}`);
+      }),
+    );
+
+    const session = jobSession({
+      access: "dt-old",
+      refresh: "drt-old",
+      deviceToken: "dt-old",
+      deviceRefresh: "drt-old",
+      deviceChat: true,
+    });
+    const controller = new AbortController();
+    const abortedUsage = fetchQoderUsageForMode(session, "global", controller.signal);
+    const chatRenewal = refreshSession(session, "global");
+
+    await Promise.resolve();
+    controller.abort(new Error("caller aborted"));
+    await expect(abortedUsage).rejects.toThrow("caller aborted");
+
+    releaseRefresh();
+    const renewed = await chatRenewal;
+    expect(renewed.access).toBe("dt-new");
+    expect(refreshCalls).toBe(1);
   });
 });

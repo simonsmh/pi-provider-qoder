@@ -268,28 +268,48 @@ export async function tradeDeviceTokenForJobToken(
 
 const refreshLocks = new Map<string, Promise<QoderSession>>();
 const spentRefreshes = new Map<string, { session: QoderSession; at: number }>();
+const deviceRefreshLocks = new Map<string, Promise<QoderSession>>();
+const spentDeviceRefreshes = new Map<string, { session: QoderSession; at: number }>();
 const KEEP_SPENT_MS = 60 * 60 * 1000;
 
 /** Clear process-memory refresh state (used by tests that mutate credentials). */
 export function clearQoderSessionCaches(): void {
   refreshLocks.clear();
   spentRefreshes.clear();
+  deviceRefreshLocks.clear();
+  spentDeviceRefreshes.clear();
 }
 
-function recordSpent(spentRefresh: string, session: QoderSession): QoderSession {
+function recordSpentIn(
+  map: Map<string, { session: QoderSession; at: number }>,
+  spentRefresh: string,
+  session: QoderSession,
+): QoderSession {
   const now = Date.now();
-  for (const [key, value] of spentRefreshes) {
-    if (now - value.at > KEEP_SPENT_MS) spentRefreshes.delete(key);
+  for (const [key, value] of map) {
+    if (now - value.at > KEEP_SPENT_MS) map.delete(key);
   }
-  if (spentRefresh) spentRefreshes.set(spentRefresh, { session, at: now });
+  if (spentRefresh) map.set(spentRefresh, { session, at: now });
   return session;
 }
 
-function followSpent(session: QoderSession): QoderSession | null {
-  if (!session.refresh) return null;
-  const spent = spentRefreshes.get(session.refresh);
+function followSpentIn(
+  map: Map<string, { session: QoderSession; at: number }>,
+  refresh: string | undefined,
+): QoderSession | null {
+  if (!refresh) return null;
+  const spent = map.get(refresh);
   if (!spent || Date.now() - spent.at > KEEP_SPENT_MS) return null;
   return spent.session;
+}
+
+function recordSpent(spentRefresh: string, session: QoderSession): QoderSession {
+  return recordSpentIn(spentRefreshes, spentRefresh, session);
+}
+
+function followSpent(session: QoderSession): QoderSession | null {
+  const refresh = session.deviceChat ? session.deviceRefresh || session.refresh : session.refresh;
+  return followSpentIn(spentRefreshes, refresh);
 }
 
 async function refreshSessionInner(
@@ -300,7 +320,7 @@ async function refreshSessionInner(
   const session = normalizeSession(credentials);
   const spent = followSpent(session);
   if (spent) return spent;
-  const spentRefresh = session.refresh;
+  const spentRefresh = session.deviceChat ? session.deviceRefresh || session.refresh : session.refresh;
 
   // A pre-unification device login upgrades to a job token on its first
   // refresh: trade the device token, and only keep chatting on it when
@@ -401,6 +421,52 @@ export function refreshSession(credentials: OAuthCredentials, mode: QoderMode): 
   });
   refreshLocks.set(providerID, run);
   return run;
+}
+
+/**
+ * Rotate a session's device token pair (used when the usage endpoint refuses
+ * the current device token).
+ *
+ * When `deviceChat` is set, the device token is also the chat token, so
+ * renewal delegates to {@link refreshSession}: chat and usage share one
+ * single-flight lock and spent-token cache, and `access`/`refresh`/`expires`
+ * stay in sync with `deviceToken`/`deviceRefresh`.
+ *
+ * When the session chats on a separate job token, only `deviceToken` and
+ * `deviceRefresh` rotate behind a dedicated single-flight lock and
+ * spent-token cache, leaving the job token pair untouched.
+ */
+export function refreshDeviceToken(credentials: OAuthCredentials, mode: QoderMode): Promise<QoderSession> {
+  const session = normalizeSession(credentials);
+  if (session.deviceChat) {
+    return refreshSession(session, mode);
+  }
+  const providerID = getQoderRegionConfig(mode).providerID;
+  let inFlight = deviceRefreshLocks.get(providerID);
+  if (!inFlight) {
+    const run = withRequestTimeout(undefined, RENEWAL_TIMEOUT_MS, async (signal, arm) => {
+      arm("device token renewal");
+      const spent = followSpentIn(spentDeviceRefreshes, session.deviceRefresh);
+      if (spent) return spent;
+      const spentRefresh = session.deviceRefresh || "";
+      const device = await refreshDeviceTokenPair(session, mode, false, signal);
+      const rotated: QoderSession = {
+        ...session,
+        deviceToken: device.token,
+        deviceRefresh: device.refreshToken,
+      };
+      return recordSpentIn(spentDeviceRefreshes, spentRefresh, rotated);
+    }).finally(() => {
+      if (deviceRefreshLocks.get(providerID) === run) deviceRefreshLocks.delete(providerID);
+    });
+    deviceRefreshLocks.set(providerID, run);
+    inFlight = run;
+  }
+  return inFlight.then((rotated) => ({
+    ...session,
+    deviceToken: rotated.deviceToken,
+    deviceRefresh: rotated.deviceRefresh,
+  }));
 }
 
 /** Identity fallback for a session with no stored identity. */
