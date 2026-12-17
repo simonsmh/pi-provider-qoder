@@ -49,8 +49,6 @@ describe("Qoder regions", () => {
     // the official CLI sends e883ade2 on both sites (observed live, 2026-12-03).
     expect(getQoderRegionConfig("global").clientId).toBe("e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb");
     expect(getQoderRegionConfig("cn").clientId).toBe("e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb");
-    expect(getQoderRegionConfig("global").deviceChat).toBe(false);
-    expect(getQoderRegionConfig("cn").deviceChat).toBe(true);
 
     const globalLogin = getQoderDeviceLoginURL("global", "challenge", "machine-1", "nonce-1");
     expect(globalLogin).toBe(

@@ -19,13 +19,6 @@ export interface QoderRegionConfig {
   userNameFallback: string;
   userEmailFallback: string;
   usageTitle: string;
-  /**
-   * The site's CLI chats on the device token itself and never asks for a job
-   * token, so a refused job-token trade falls back to the device token as the
-   * chat token instead of failing login (magpie qoder-cn, `deviceChat`).
-   * The international site always trades for a job token.
-   */
-  deviceChat: boolean;
 }
 
 const QODER_REGIONS: Record<QoderMode, QoderRegionConfig> = {
@@ -51,7 +44,6 @@ const QODER_REGIONS: Record<QoderMode, QoderRegionConfig> = {
     userNameFallback: "Qoder User",
     userEmailFallback: "user@qoder.com",
     usageTitle: "Qoder AI Plan",
-    deviceChat: false,
   },
   cn: {
     mode: "cn",
@@ -73,7 +65,6 @@ const QODER_REGIONS: Record<QoderMode, QoderRegionConfig> = {
     userNameFallback: "Qoder CN User",
     userEmailFallback: "user@qoder.com.cn",
     usageTitle: "Qoder CN Plan",
-    deviceChat: true,
   },
 };
 
@@ -142,12 +133,11 @@ export function getQoderRefreshURL(mode: QoderMode): string {
 }
 
 /**
- * Trade a device token for the job token chat calls use:
+ * Trade a device token for a job token:
  * POST /api/v1/me/jobToken { clientId } with the device token as bearer.
- * This is the step the old device flow skipped — it used the device token
- * itself as the chat token on both sites. Magpie's deviceSignIn does the
- * trade on both sites; on Qoder CN a 4xx answer means the CLI's own
- * behaviour instead (chat on the device token, `deviceChat`).
+ * Preferred when Qoder grants one, while a refused or failed trade on either
+ * site falls back to chatting on the device token (`deviceChat`), matching
+ * the official CLI (checked at 1.1.104, 1.1.110, 1.1.114).
  */
 export function getQoderJobTokenURL(mode: QoderMode): string {
   return `${getQoderRegionConfig(mode).openApiUrl}/api/v1/me/jobToken`;

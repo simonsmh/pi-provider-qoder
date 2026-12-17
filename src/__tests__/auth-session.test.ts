@@ -167,9 +167,12 @@ describe("refreshSession", () => {
     await expect(refreshSession(jobSession(), "global")).rejects.toMatchObject({ expired: true });
   });
 
-  it("renews a deviceChat session through /api/v1/deviceToken/refresh", async () => {
+  it.each([
+    ["global", "https://openapi.qoder.sh/api/v1/deviceToken/refresh"],
+    ["cn", "https://openapi.qoder.com.cn/api/v1/deviceToken/refresh"],
+  ] as const)("renews a %s deviceChat session through /api/v1/deviceToken/refresh", async (mode, expectedUrl) => {
     const fetchMock = vi.fn(async (url: unknown) => {
-      expect(String(url)).toBe("https://openapi.qoder.com.cn/api/v1/deviceToken/refresh");
+      expect(String(url)).toBe(expectedUrl);
       return jsonResponse({ token: "dt-new", refresh_token: "drt-new", expires_in: 3600 });
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -182,7 +185,7 @@ describe("refreshSession", () => {
         deviceRefresh: "drt-old",
         deviceChat: true,
       }),
-      "cn",
+      mode,
     );
 
     expect(renewed.access).toBe("dt-new");

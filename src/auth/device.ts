@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { getMachineId } from "../cosy.js";
-import { getQoderDeviceLoginURL, getQoderDevicePollURL, getQoderRegionConfig, type QoderMode } from "../region.js";
+import { getQoderDeviceLoginURL, getQoderDevicePollURL, type QoderMode } from "../region.js";
 import { parseDeviceTokenExpiry } from "./expiry.js";
 import { fetchUserInfo } from "./pat.js";
 import type { QoderSession } from "./session.js";
@@ -91,12 +91,13 @@ export interface DeviceFlowCallbacks {
 }
 
 /**
- * Run the device flow for a site and return the unified session: the
- * device token is traded for a job token, which becomes the chat token and
- * whose refresh token becomes `refresh`. The device pair is kept alongside
- * for usage reads. When the site's CLI chats on the device token itself
- * (Qoder CN, `deviceChat`) and Qoder refuses the trade, the session chats
- * on the device token instead of failing login.
+ * Run the device flow for a site and return the unified session: try to trade
+ * the device token for a job token (the chat token), keeping the device pair
+ * alongside. Both sites' device tokens are valid chat tokens, so a refused or
+ * failed trade falls back to a `deviceChat` session instead of failing login.
+ * The official CLI (checked at 1.1.104, 1.1.110 and 1.1.114) never makes this
+ * trade at all: its device flow uses the polled token directly as the chat
+ * token and renews it through deviceToken/refresh.
  */
 export async function runDeviceFlow(mode: QoderMode, callbacks: DeviceFlowCallbacks): Promise<QoderSession> {
   const { codeVerifier, codeChallenge } = generatePKCE();
@@ -134,19 +135,20 @@ export async function runDeviceFlow(mode: QoderMode, callbacks: DeviceFlowCallba
     deviceRefresh: device.refreshToken,
   } as QoderSession;
 
-  // Trade the device token for the job token chat calls use.
-  let job: Awaited<ReturnType<typeof tradeDeviceTokenForJobToken>>;
+  // The device token is a valid chat token on both sites. Prefer the job
+  // token when Qoder trades for one, but a refused/failed trade is no longer
+  // a failed sign-in: fall back to chatting on the device token and renewing
+  // it as one. This matches the official CLI, which never makes the trade and
+  // chats on the device token directly in the versions checked above.
   try {
-    job = await tradeDeviceTokenForJobToken(device.token, mode);
-  } catch (error) {
-    throw new Error(`Qoder job token trade failed: ${error instanceof Error ? error.message : String(error)}`);
+    const job = await tradeDeviceTokenForJobToken(device.token, mode, callbacks.signal);
+    if (job?.token) {
+      return { ...base, access: job.token, refresh: job.refreshToken, expires: job.expires };
+    }
+  } catch {
+    if (callbacks.signal?.aborted) throw new Error("Login cancelled");
+    // Fall through to the device-token chat session.
   }
-  if (job?.token) {
-    return { ...base, access: job.token, refresh: job.refreshToken, expires: job.expires };
-  }
-
-  if (getQoderRegionConfig(mode).deviceChat) {
-    return { ...base, deviceChat: true };
-  }
-  throw new Error("Qoder job token trade was refused; sign in again");
+  if (callbacks.signal?.aborted) throw new Error("Login cancelled");
+  return { ...base, deviceChat: true };
 }
