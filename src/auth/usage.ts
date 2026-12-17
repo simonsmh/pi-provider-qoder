@@ -1,7 +1,8 @@
 import type { OAuthCredentials } from "@earendil-works/pi-ai";
+import { waitWithSignal } from "../protocol/transport.js";
 import { getQoderRegionConfig, getQoderUsageURL, type QoderMode } from "../region.js";
 import { saveCredentialsToAuthFile } from "./oauth.js";
-import { normalizeSession, type QoderSession, refreshDeviceTokenPair } from "./session.js";
+import { normalizeSession, refreshDeviceToken } from "./session.js";
 
 export interface QoderQuotaBucket {
   total?: number;
@@ -110,15 +111,13 @@ export async function fetchQoderUsageForMode(
   // The device token has no recorded expiry and is rotated when refused.
   const token = session.deviceToken || session.access;
   const response = await fetchUsageWithToken(mode, token, signal).catch(async (error) => {
-    if (session.deviceToken && error instanceof UsageRefusedError) {
-      const device = await refreshDeviceTokenPair(session, mode, false);
-      const rotated: QoderSession = {
-        ...session,
-        deviceToken: device.token,
-        deviceRefresh: device.refreshToken,
-      };
+    if ((session.deviceToken || session.deviceChat) && error instanceof UsageRefusedError) {
+      const renewal = refreshDeviceToken(session, mode);
+      if (signal) renewal.catch(() => {});
+      const rotated = signal ? await waitWithSignal(renewal, signal) : await renewal;
       saveCredentialsToAuthFile(region.providerID, rotated);
-      return fetchUsageWithToken(mode, device.token, signal);
+      const nextToken = rotated.deviceToken && rotated.deviceToken !== token ? rotated.deviceToken : rotated.access;
+      return fetchUsageWithToken(mode, nextToken, signal);
     }
     throw error;
   });
