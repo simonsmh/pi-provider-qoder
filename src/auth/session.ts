@@ -159,7 +159,7 @@ async function postTokenPair(
   return { status: response.status, json };
 }
 
-/** Trade a job refresh token for a new pair; 401/403 means the sign-in is gone. */
+/** Trade a job refresh token for a new pair; 400/401/403 means the sign-in is gone. */
 export async function refreshJobTokenPair(
   session: QoderSession,
   mode: QoderMode,
@@ -174,7 +174,7 @@ export async function refreshJobTokenPair(
     undefined,
     signal,
   );
-  if (status === 401 || status === 403) {
+  if (status === 400 || status === 401 || status === 403) {
     throw new SignInGone(`Qoder sign-in has expired — sign in again (job token refresh: status ${status})`);
   }
   if (status !== 200) {
@@ -206,7 +206,7 @@ export async function refreshDeviceTokenPair(
     undefined,
     signal,
   );
-  if (status === 401 || status === 403) {
+  if (status === 400 || status === 401 || status === 403) {
     // A device token that is also the chat token lapses the account; one
     // that only serves the account pages (usage) does not — chat still works.
     if (forChat) {

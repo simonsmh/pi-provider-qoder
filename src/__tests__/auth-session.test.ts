@@ -5,6 +5,7 @@ import {
   isLapsedAuthError,
   normalizeSession,
   type QoderSession,
+  refreshDeviceTokenPair,
   refreshSession,
   SignInGone,
 } from "../auth/session.js";
@@ -157,14 +158,65 @@ describe("refreshSession", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it("throws SignInGone when the job refresh lapses with no PAT and no device token", async () => {
+  it.each([400, 401, 403])("throws SignInGone when the job refresh returns %i with no fallback", async (status) => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => jsonResponse({ message: "expired" }, 401)),
+      vi.fn(async () => jsonResponse({ errorCode: "BadRequest", errorMessage: "Bad request" }, status)),
     );
 
     await expect(refreshSession(jobSession(), "global")).rejects.toBeInstanceOf(SignInGone);
     await expect(refreshSession(jobSession(), "global")).rejects.toMatchObject({ expired: true });
+  });
+
+  it("re-exchanges the PAT when job refresh rejects the token with 400", async () => {
+    const fetchMock = vi.fn(async (url: unknown) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/jobToken/refresh")) return jsonResponse({ errorCode: "BadRequest" }, 400);
+      if (u.endsWith("/api/v1/jobToken/exchange"))
+        return jsonResponse({ token: "jt-pat", refresh_token: "jrt-pat", expires_in: 86400000 });
+      if (u.endsWith("/api/v1/userinfo"))
+        return jsonResponse({ id: "user-1", email: "test@example.com", name: "Test User" });
+      throw new Error(`unexpected fetch ${u}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const renewed = await refreshSession(jobSession({ pat: "pt-abc", patAuth: true }), "global");
+    expect(renewed.access).toBe("jt-pat");
+    expect(renewed.refresh).toBe("jrt-pat");
+  });
+
+  it.each([400, 401, 403])(
+    "treats device refresh %i as SignInGone for chat and refused for usage-only",
+    async (status) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => jsonResponse({ errorCode: "DeviceRefreshTokenPrefixInvalid" }, status)),
+      );
+
+      const session = jobSession({
+        access: "dt-old",
+        refresh: "bad-refresh",
+        deviceToken: "dt-old",
+        deviceRefresh: "bad-refresh",
+        deviceChat: true,
+      });
+      await expect(refreshSession(session, "global")).rejects.toBeInstanceOf(SignInGone);
+
+      const usageErr = await refreshDeviceTokenPair(session, "global", false).catch((e: unknown) => e);
+      expect(usageErr).not.toBeInstanceOf(SignInGone);
+      expect(usageErr).toMatchObject({ refused: true });
+    },
+  );
+
+  it("keeps 5xx refresh failures transient (not SignInGone)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ message: "unavailable" }, 503)),
+    );
+
+    const err = await refreshSession(jobSession(), "global").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(SignInGone);
   });
 
   it("renews a deviceChat session through /api/v1/deviceToken/refresh", async () => {
